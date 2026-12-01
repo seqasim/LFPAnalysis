@@ -11,7 +11,7 @@ Use this before group-level statistics, ROI-averaged summaries, or seed-based co
 ## Required inputs
 
 - Bipolar electrode metadata with atlas columns — for the sample data use `../data/sample_labels_bp` (CSV). Key columns: `label`, `NMM`, `BN246`, `YBA_1`, plus `salman_region` and `hemisphere` for connectivity seed/target helpers.
-- Packaged atlas table `data/YBA_ROI_labelled.xlsx` (loaded automatically by `analysis_utils`).
+- Packaged atlas table `LFPAnalysis/YBA_ROI_labelled.xlsx` (loaded automatically by `analysis_utils`; no action needed).
 - For `make_seed_target_df`: an MNE `Epochs` object whose channel names match `elec_df.label`.
 
 ## Minimal example

@@ -66,11 +66,6 @@ def empty_sync_summary() -> pd.DataFrame:
     return pd.DataFrame(columns=SYNC_SUMMARY_COLUMNS)
 
 
-def empty_tfr_metadata() -> pd.DataFrame:
-    """Create an empty TFR metadata table with the standard schema."""
-    return pd.DataFrame(columns=TFR_METADATA_COLUMNS)
-
-
 def build_sync_summary(
     *,
     source: str,

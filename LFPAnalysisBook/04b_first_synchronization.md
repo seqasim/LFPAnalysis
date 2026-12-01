@@ -54,6 +54,6 @@ For this sample, `sample_beh.csv` event times already index correctly into the ~
 
 ## Old-to-new translation note
 
-The Condensed Notebook called `sync_utils.synchronize_data` after loading the photodiode. The stable API does not wrap sync yet—use `sync_utils` directly, then pass transformed times to `build_event_locked_pipeline_config`.
+The Condensed Notebook called `sync_utils.synchronize_data` after loading the photodiode. Pass the resulting `slope`/`offset` into `build_event_locked_pipeline_config` (or use `load_precomputed_sync(slopes_path, offsets_path, subject, day)` for saved EMU pickle tables). Call `load_precomputed_sync(slopes_path, offsets_path)` with no subject/day to inspect the full tables. If Day2 sync is missing or empty but Day1 values exist, Day1 is inherited with a printed warning. Identity sync (`slope=1`, `offset=0`) is **not** the default — set `events_in_neural_time=True` only when event times are already in neural recording seconds (as with `sample_beh.csv`).
 
 Next step: {doc}`05_first_artifact_pass`

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-
 from LFPAnalysis.schemas import build_baseline_summary, build_event_table
 
 

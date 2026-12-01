@@ -26,10 +26,10 @@ TfrMethod = Literal["none", "morlet"]
 SyncSource = Literal["none", "photodiode", "ttl", "precomputed"]
 InputFormat = Literal["edf", "neuralynx", "mne"]
 
-# Default working dtype name for signal / TFR arrays. float32 halves RAM vs float64
-# while remaining sufficient for typical iEEG/LFP analysis on local machines.
-# Resolved to a NumPy dtype at use sites via ``numpy.dtype(WORKING_DTYPE)``.
-WORKING_DTYPE = "float32"
+# Raw and Epochs stay float64 for native MNE filtering and FIF save compatibility.
+# Single-trial TFR arrays default to float32 to roughly halve RAM and HDF5 size.
+WORKING_DTYPE = "float64"
+TFR_DTYPE = "float32"
 
 
 @dataclass(slots=True)
@@ -50,6 +50,9 @@ class LoadConfig:
     seeg_names: list[str] = field(default_factory=list)
     drop_names: list[str] = field(default_factory=list)
     pick_channels: list[str] = field(default_factory=list)
+    # Clinical / Iowa NLX helpers (ignored for FIF/EDF unless electrode metadata is loaded).
+    site: str = "MSSM"
+    electrode_path: PathLike | None = None
 
 
 @dataclass(slots=True)
@@ -60,6 +63,9 @@ class ReferenceConfig:
     electrode_path: PathLike | None = None
     site: str = "MSSM"
     car_trim_proportion: float = 0.2
+    bad_channels: list[str] | None = None
+    bad_channels_path: PathLike | None = None
+    canonical_channels_path: PathLike | None = None
 
 
 @dataclass(slots=True)
@@ -126,8 +132,9 @@ class EpochConfig:
     enabled: bool = False
     event_name: str = "task_event"
     event_times: list[float] = field(default_factory=list)
-    slope: float = 1.0
-    offset: float = 0.0
+    # Required when enabled=True unless builders resolve via events_in_neural_time.
+    slope: float | None = None
+    offset: float | None = None
     tmin: float = -0.5
     tmax: float = 1.5
     buffer_s: float = 1.0

@@ -2,25 +2,23 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 import pytest
-
 from LFPAnalysis import ArtifactConfig, BaselineConfig, detect_artifacts
 from LFPAnalysis.config import EpochConfig, LoadConfig, ReferenceConfig
 from LFPAnalysis.exceptions import ConfigurationError
+from LFPAnalysis.mne_compat import ensure_preloaded, get_mne_data_array
 from LFPAnalysis.schemas import ARTIFACT_EVENT_COLUMNS
 from LFPAnalysis.workflow import (
-    _downcast_mne_data,
-    _get_data_array,
     baseline_lfp,
     compute_tfr_features,
     derive_referenced_electrode_df,
-    load_lfp,
     load_electrode_metadata,
+    load_lfp,
     make_epochs,
     preprocess_lfp,
 )
@@ -119,8 +117,8 @@ def test_get_data_array_fallback_without_private_buffer():
         def get_data(self, copy=False):
             return np.ones((2, 5), dtype=np.float64)
 
-    arr = _get_data_array(FakeRaw(), copy=False)
-    assert arr.dtype == np.dtype("float32")
+    arr = get_mne_data_array(FakeRaw(), copy=False)
+    assert arr.dtype == np.dtype("float64")
     assert arr.shape == (2, 5)
 
 
@@ -133,28 +131,24 @@ def test_get_data_array_typeerror_fallback():
         def get_data(self):
             return np.ones((1, 4), dtype=np.float64)
 
-    arr = _get_data_array(FakeRaw(), copy=True)
-    assert arr.dtype == np.dtype("float32")
+    arr = get_mne_data_array(FakeRaw(), copy=True)
+    assert arr.dtype == np.dtype("float64")
 
 
 @pytest.mark.unit
-def test_downcast_restores_dtype_even_when_preload_false():
+def test_ensure_preloaded_loads_when_preload_false():
     class FakeRaw:
         preload = False
-        _data = np.ones((1, 3), dtype=np.float64)
+        loaded = False
 
-    out = _downcast_mne_data(FakeRaw())
-    assert out._data.dtype == np.dtype("float32")
+        def load_data(self):
+            self.preload = True
+            self.loaded = True
 
-
-@pytest.mark.unit
-def test_downcast_skips_when_data_missing():
-    class FakeRaw:
-        preload = False
-        _data = None
-
-    out = _downcast_mne_data(FakeRaw())
-    assert out._data is None
+    raw = FakeRaw()
+    assert ensure_preloaded(raw) is raw
+    assert raw.loaded is True
+    assert raw.preload is True
 
 
 @pytest.mark.unit
@@ -167,7 +161,10 @@ def test_make_epochs_requires_event_times():
 @pytest.mark.unit
 def test_make_epochs_requires_raw_like():
     with pytest.raises(ConfigurationError):
-        make_epochs(object(), EpochConfig(enabled=True, event_times=[1.0]))
+        make_epochs(
+            object(),
+            EpochConfig(enabled=True, event_times=[1.0], slope=1.0, offset=0.0),
+        )
 
 
 @pytest.mark.unit
@@ -216,11 +213,23 @@ def test_derive_referenced_electrode_df_passthrough_for_name_preserving_methods(
 
 
 @pytest.mark.unit
-def test_derive_referenced_electrode_df_warns_on_missing_contact():
+def test_derive_referenced_electrode_df_raises_on_missing_contact():
+    from LFPAnalysis.exceptions import DataContractError
+
     elec = pd.DataFrame({"label": ["a1"], "mni_x": [1.0]})
-    with pytest.warns(RuntimeWarning, match="Could not derive electrode row"):
-        derived = derive_referenced_electrode_df(elec, ["a1-a2"], method="bipolar")
-    assert derived.empty
+    with pytest.raises(DataContractError, match="Could not derive electrode row"):
+        derive_referenced_electrode_df(elec, ["a1-a2"], method="bipolar")
+
+
+@pytest.mark.unit
+def test_validate_electrode_df_matches_channels():
+    from LFPAnalysis.exceptions import DataContractError
+    from LFPAnalysis.workflow import validate_electrode_df_matches_channels
+
+    table = pd.DataFrame({"label": ["a1-a2", "a2-a3"]})
+    validate_electrode_df_matches_channels(table, ["a1-a2", "a2-a3"])
+    with pytest.raises(DataContractError, match="do not match"):
+        validate_electrode_df_matches_channels(table, ["a1-a2"])
 
 
 @pytest.mark.unit
@@ -274,11 +283,105 @@ def test_make_epochs_drops_nan_and_none_times_with_metadata(mne_module):
         event_times=[1.0, np.nan, 2.0, "None"],
         tmin=-0.2,
         tmax=0.3,
+        slope=1.0,
+        offset=0.0,
         metadata={"trial": [10, 20, 30, 40]},
     )
     epochs = make_epochs(raw, config)
     assert len(epochs) == 2
     assert list(epochs.metadata["trial"]) == [10, 30]
+
+
+@pytest.mark.unit
+def test_make_epochs_raises_on_out_of_bounds_events(mne_module):
+    from LFPAnalysis.exceptions import DataContractError
+
+    sfreq = 100.0
+    raw = mne_module.io.RawArray(
+        np.vstack([np.sin(np.arange(500) / sfreq)]),  # 5 seconds
+        mne_module.create_info(["l1"], sfreq, ch_types=["seeg"]),
+        verbose=False,
+    )
+    config = EpochConfig(
+        enabled=True,
+        event_name="cue_on",
+        event_times=[1.0, 4.5],  # second event window exceeds raw end
+        tmin=-1.0,
+        tmax=2.0,
+        slope=1.0,
+        offset=0.0,
+    )
+    with pytest.raises(DataContractError, match="Epoch count mismatch"):
+        make_epochs(raw, config)
+
+
+@pytest.mark.unit
+def test_load_precomputed_sync_round_trip(tmp_path):
+    import pickle
+
+    from LFPAnalysis import load_precomputed_sync
+    from LFPAnalysis.exceptions import DataContractError
+
+    slopes = {"MS017": {"Day2": [1.002]}, "UI001": {"Day1": [1.0]}}
+    offsets = {"MS017": {"Day2": [-74.9]}, "UI001": {"Day1": [0.0]}}
+    slopes_path = tmp_path / "slopes.json"
+    offsets_path = tmp_path / "offsets.json"
+    slopes_path.write_bytes(pickle.dumps(slopes))
+    offsets_path.write_bytes(pickle.dumps(offsets))
+    slope, offset = load_precomputed_sync(slopes_path, offsets_path, "MS017", "Day2")
+    assert slope == pytest.approx(1.002)
+    assert offset == pytest.approx(-74.9)
+
+    all_slopes, all_offsets = load_precomputed_sync(slopes_path, offsets_path)
+    assert all_slopes == slopes
+    assert all_offsets == offsets
+
+    with pytest.raises(DataContractError, match="both subject and day"):
+        load_precomputed_sync(slopes_path, offsets_path, subject="MS017")
+
+    empty = {"UI001": {"Day2": []}}
+    empty_path = tmp_path / "empty_slopes.json"
+    empty_path.write_bytes(pickle.dumps(empty))
+    offsets_path.write_bytes(pickle.dumps({"UI001": {"Day2": []}}))
+    with pytest.raises(DataContractError, match="empty"):
+        load_precomputed_sync(empty_path, offsets_path, "UI001", "Day2")
+
+
+@pytest.mark.unit
+def test_load_precomputed_sync_day2_inherits_day1(tmp_path):
+    import pickle
+
+    from LFPAnalysis import load_precomputed_sync
+    from LFPAnalysis.exceptions import DataContractError
+
+    slopes_path = tmp_path / "slopes.json"
+    offsets_path = tmp_path / "offsets.json"
+
+    # Empty Day2 lists → inherit Day1.
+    slopes_path.write_bytes(
+        pickle.dumps({"UI001": {"Day1": [1.01], "Day2": []}})
+    )
+    offsets_path.write_bytes(
+        pickle.dumps({"UI001": {"Day1": [-12.5], "Day2": []}})
+    )
+    with pytest.warns(UserWarning, match="Day2.*UI001|UI001.*Day2"):
+        slope, offset = load_precomputed_sync(slopes_path, offsets_path, "UI001", "Day2")
+    assert slope == pytest.approx(1.01)
+    assert offset == pytest.approx(-12.5)
+
+    # Missing Day2 keys → inherit Day1.
+    slopes_path.write_bytes(pickle.dumps({"UI002": {"Day1": [0.99]}}))
+    offsets_path.write_bytes(pickle.dumps({"UI002": {"Day1": [3.0]}}))
+    with pytest.warns(UserWarning, match="UI002"):
+        slope, offset = load_precomputed_sync(slopes_path, offsets_path, "UI002", "Day2")
+    assert slope == pytest.approx(0.99)
+    assert offset == pytest.approx(3.0)
+
+    # Empty Day2 with no Day1 still fails.
+    slopes_path.write_bytes(pickle.dumps({"UI003": {"Day2": []}}))
+    offsets_path.write_bytes(pickle.dumps({"UI003": {"Day2": []}}))
+    with pytest.raises(DataContractError, match="empty"):
+        load_precomputed_sync(slopes_path, offsets_path, "UI003", "Day2")
 
 
 @pytest.mark.unit
@@ -314,8 +417,8 @@ def test_compute_tfr_features_cross_event_uses_trialwise_baseline(monkeypatch, m
         verbose=False,
     )
 
-    from LFPAnalysis.config import TfrConfig
     import LFPAnalysis.workflow as workflow_mod
+    from LFPAnalysis.config import TfrConfig
 
     calls = {"count": 0}
 
@@ -324,9 +427,14 @@ def test_compute_tfr_features_cross_event_uses_trialwise_baseline(monkeypatch, m
         return kwargs["data"] - np.nanmean(kwargs["baseline_mne"], axis=(0, 3), keepdims=True)
 
     monkeypatch.setattr(
-        workflow_mod,
-        "_legacy_preprocess_module",
-        lambda: SimpleNamespace(baseline_trialwise_TFR=_fake_trialwise, _nan_mask_tfr_events=lambda *a, **k: None),
+        workflow_mod.lfp_preprocess_utils,
+        "baseline_trialwise_TFR",
+        _fake_trialwise,
+    )
+    monkeypatch.setattr(
+        workflow_mod.lfp_preprocess_utils,
+        "_nan_mask_tfr_events",
+        lambda *a, **k: None,
     )
 
     tfr = compute_tfr_features(
@@ -371,8 +479,8 @@ def test_compute_tfr_features_applies_separate_baseline_crop(monkeypatch, mne_mo
         verbose=False,
     )
 
-    from LFPAnalysis.config import TfrConfig
     import LFPAnalysis.workflow as workflow_mod
+    from LFPAnalysis.config import TfrConfig
 
     captured: dict[str, np.ndarray] = {}
 
@@ -392,9 +500,14 @@ def test_compute_tfr_features_applies_separate_baseline_crop(monkeypatch, mne_mo
 
     monkeypatch.setattr(mne_module.Epochs, "compute_tfr", _fake_compute_tfr)
     monkeypatch.setattr(
-        workflow_mod,
-        "_legacy_preprocess_module",
-        lambda: SimpleNamespace(baseline_trialwise_TFR=_fake_trialwise, _nan_mask_tfr_events=lambda *a, **k: None),
+        workflow_mod.lfp_preprocess_utils,
+        "baseline_trialwise_TFR",
+        _fake_trialwise,
+    )
+    monkeypatch.setattr(
+        workflow_mod.lfp_preprocess_utils,
+        "_nan_mask_tfr_events",
+        lambda *a, **k: None,
     )
 
     tfr = compute_tfr_features(

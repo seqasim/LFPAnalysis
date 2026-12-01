@@ -22,26 +22,23 @@ config = build_basic_pipeline_config(Path("data/sample_ieeg.fif"), file_format="
 result = run_pipeline(config)
 ```
 
-### Compatibility shims for old notebook users
+### Direct utility modules for old notebook users
 
-Use `LFPAnalysis.legacy` when translating old code incrementally.
+Use `lfp_preprocess_utils`, `analysis_utils`, and `oscillation_utils` directly when translating old code incrementally or when the stable API does not yet cover your workflow, especially for time-frequency and connectivity analyses.
 
 ```python
-from LFPAnalysis import legacy
+from LFPAnalysis import lfp_preprocess_utils
 
-# Emits a DeprecationWarning with the new equivalent.
-epochs = legacy.make_epochs(
+epochs = lfp_preprocess_utils.make_epochs(
     load_path="data/sample_ieeg_continuous_rest.fif",
+    slope=1.0,
+    offset=0.0,  # demo times are already neural seconds; identity sync transform
     behav_name="demo",
     behav_times=[5.0, 10.0, 15.0],
     ev_start_s=0.5,
     ev_end_s=1.0,
 )
 ```
-
-### Advanced utility modules
-
-Use `lfp_preprocess_utils`, `analysis_utils`, and `oscillation_utils` when the stable API does not yet cover your workflow, especially for time-frequency and connectivity analyses.
 
 The advanced utility layer now shares a few explicit conventions:
 
@@ -57,7 +54,7 @@ If you need to combine utility modules directly, use the advanced utility intero
 - I just want to load sample data: `build_basic_pipeline_config(...)`
 - I want to epoch task events: `build_event_locked_pipeline_config(...)`
 - I want PSD or FOOOF: `build_spectral_pipeline_config(...)`
-- I used the old notebooks: `LFPAnalysis.legacy` plus the migration chapters in `LFPAnalysisBook/`
+- I used the old notebooks: import `lfp_preprocess_utils` directly, plus the migration chapters in `LFPAnalysisBook/`
 
 ## Install
 
@@ -100,6 +97,7 @@ config = build_event_locked_pipeline_config(
     file_format="mne",
     event_name="demo",
     event_times=[5.0, 10.0, 15.0],
+    events_in_neural_time=True,  # demo times are already neural seconds
     baseline_mode="zscore",
     baseline_window=(-0.5, 0.0),
 )
@@ -127,8 +125,7 @@ The canonical onboarding path is `LFPAnalysisBook/`.
 
 ### Transitional
 
-- compatibility wrappers in `LFPAnalysis.legacy`
-- migration documentation for old notebook users
+- migration documentation for old notebook users translating directly to utility-module calls
 
 ### Still advanced
 

@@ -48,7 +48,7 @@ worked_examples:
     required_plot: false
   - chapter: 22_translate_condensed_notebook.md
     notebook: worked-examples/22_migrating_condensed_notebook.ipynb
-    required_symbols: [build_basic_pipeline_config, legacy]
+    required_symbols: [build_basic_pipeline_config, lfp_preprocess_utils]
     required_plot: false
 
 smoke_tests:

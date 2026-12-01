@@ -24,8 +24,9 @@ def tests(session: nox.Session) -> None:
         "import numpy; import pytest; raise SystemExit(pytest.main(["
         "'-m', 'not notebook and not slow', "
         "'--cov=LFPAnalysis.workflow', "
+        "'--cov=LFPAnalysis.prep', "
         "'--cov=LFPAnalysis.builders', "
-        "'--cov=LFPAnalysis.legacy', "
+        "'--cov=LFPAnalysis.mne_compat', "
         "'--cov-fail-under=80'"
         "]))",
     )

@@ -1,16 +1,15 @@
 # The following IO code comes from here: https://github.com/alafuzof/NeuralynxIO/blob/master/neuralynx_io/neuralynx_io.py
 
-# A smart person (not me??) might compare this code to NLX's own MATLAB IO code to verify that this is valid... 
+# A smart person (not me??) might compare this code to NLX's own MATLAB IO code to verify that this is valid...
 
 # coding=utf-8
 
-from __future__ import division
-
+import datetime
 import os
 import warnings
-import numpy as np
-import datetime
 from pathlib import Path
+
+import numpy as np
 
 HEADER_LENGTH = 16 * 1024  # 16 kilobytes of header
 
@@ -90,12 +89,12 @@ def _infer_channel_type(
 
 def read_header(fid):
     """Read raw header data from file object.
-    
+
     Parameters
     ----------
     fid
         File object.
-    
+
     Returns
     -------
     bytes
@@ -112,12 +111,12 @@ def read_header(fid):
 
 def parse_header(raw_hdr):
     """Parse header string into dictionary.
-    
+
     Parameters
     ----------
     raw_hdr : bytes
         Raw header bytes.
-    
+
     Returns
     -------
     dict
@@ -138,10 +137,8 @@ def parse_header(raw_hdr):
     # Try to read the original file path
     try:
         assert hdr_lines[1].split()[1:3] == ['File', 'Name']
-        hdr[u'FileName']  = ' '.join(hdr_lines[1].split()[3:])
-        # hdr['save_path'] = hdr['FileName']
-    except:
-        # warnings.warn('Unable to parse original file path from Neuralynx header: ' + hdr_lines[1])
+        hdr[u'FileName'] = ' '.join(hdr_lines[1].split()[3:])
+    except (AssertionError, IndexError, ValueError):
         pass
 
     # Process lines with file opening and closing times
@@ -155,17 +152,16 @@ def parse_header(raw_hdr):
         try:
             name, value = line[1:].split()  # Ignore the dash and split PARAM_NAME and PARAM_VALUE
             hdr[name] = value
-        except:
-            # warnings.warn('Unable to parse parameter line from Neuralynx header: ' + line)
-
-            return hdr
+        except (ValueError, IndexError):
+            # Skip malformed parameter lines instead of aborting the header parse.
+            continue
 
     return hdr
 
 
 def read_records(fid, record_dtype, record_skip: int = 0, count=None):
     """Read records from file object.
-    
+
     Parameters
     ----------
     fid
@@ -176,7 +172,7 @@ def read_records(fid, record_dtype, record_skip: int = 0, count=None):
         Number of records to skip. Default is 0.
     count : int, optional
         Number of records to read. Default is None (all).
-    
+
     Returns
     -------
     np.ndarray
@@ -198,14 +194,14 @@ def read_records(fid, record_dtype, record_skip: int = 0, count=None):
 
 def estimate_record_count(file_path: str, record_dtype):
     """Estimate number of records from file size.
-    
+
     Parameters
     ----------
     file_path : str
         Path to file.
     record_dtype
         NumPy dtype for records.
-    
+
     Returns
     -------
     float
@@ -223,12 +219,12 @@ def estimate_record_count(file_path: str, record_dtype):
 
 def parse_neuralynx_time_string(time_string: str):
     """Parse datetime from Neuralynx time string.
-    
+
     Parameters
     ----------
     time_string : str
         Time string from Neuralynx header.
-    
+
     Returns
     -------
     datetime.datetime or None
@@ -239,8 +235,7 @@ def parse_neuralynx_time_string(time_string: str):
         tmp_date = [int(x) for x in time_string.split()[4].split('/')]
         tmp_time = [int(x) for x in time_string.split()[-1].replace('.', ':').split(':')]
         tmp_microsecond = tmp_time[3] * 1000
-    except:
-        # warnings.warn('Unable to parse time string from Neuralynx header: ' + time_string)
+    except (IndexError, ValueError, TypeError):
         return None
     else:
         return datetime.datetime(tmp_date[2], tmp_date[0], tmp_date[1],  # Year, month, day
@@ -250,20 +245,24 @@ def parse_neuralynx_time_string(time_string: str):
 
 def check_ncs_records(records):
     """Check that all records are similar.
-    
+
     Parameters
     ----------
     records : np.ndarray
         Array of NCS records.
-    
+
     Returns
     -------
     bool
         True if all records are similar, False otherwise.
     """
     # Check that all the records in the array are "similar" (have the same sampling frequency etc.
+    if len(records) == 0:
+        warnings.warn('NCS file contains no records')
+        return False
     dt = np.diff(records['TimeStamp'])
-    dt = np.abs(dt - dt[0])
+    if len(dt):
+        dt = np.abs(dt - dt[0])
     if not np.all(records['ChannelNumber'] == records[0]['ChannelNumber']):
         warnings.warn('Channel number changed during record sequence')
         return False
@@ -273,7 +272,7 @@ def check_ncs_records(records):
     elif not np.all(records['NumValidSamples'] == 512):
         warnings.warn('Invalid samples in one or more records')
         return False
-    elif not np.all(dt <= 1):
+    elif len(dt) and not np.all(dt <= 1):
         warnings.warn('Time stamp difference tolerance exceeded')
         return False
     else:
@@ -282,7 +281,7 @@ def check_ncs_records(records):
 
 def load_ncs(file_path: str, load_time: bool = True, rescale_data: bool = True, signal_scaling=VOLT_SCALING):
     """Load Neuralynx .ncs continuous acquisition file.
-    
+
     Parameters
     ----------
     file_path : str
@@ -293,7 +292,7 @@ def load_ncs(file_path: str, load_time: bool = True, rescale_data: bool = True, 
         Whether to rescale data. Default is True.
     signal_scaling
         Signal scaling tuple. Default is VOLT_SCALING.
-    
+
     Returns
     -------
     dict
@@ -306,11 +305,12 @@ def load_ncs(file_path: str, load_time: bool = True, rescale_data: bool = True, 
         records = read_records(fid, NCS_RECORD)
 
     header = parse_header(raw_header)
+    if len(records) == 0:
+        raise ValueError(f"NCS file contains no records: {file_path}")
     check_ncs_records(records)
 
     # Reshape (and rescale, if requested) the data into a 1D array
     data = records['Samples'].ravel()
-    #data = records['Samples'].reshape((NCS_SAMPLES_PER_RECORD * len(records), 1))
     if rescale_data:
         try:
             # ADBitVolts specifies the conversion factor between the ADC counts and volts
@@ -344,8 +344,6 @@ def load_nev(file_path: str):
     """Load Neuralynx .nev event file.
 
     Pair with ``sync_utils.get_neural_ts_ttl`` for TTL synchronization.
-    This helper is lightly used outside the package; prefer documenting the
-    load-then-sync recipe in notebooks.
 
     Parameters
     ----------
@@ -357,15 +355,6 @@ def load_nev(file_path: str):
     dict
         Dictionary containing event data and metadata.
     """
-    import warnings
-
-    warnings.warn(
-        "`load_nev` is an advanced Neuralynx helper; pair with "
-        "`sync_utils.get_neural_ts_ttl` for sync. Recipe docs are preferred "
-        "over discovering this by name alone.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
     # Load the given file as a Neuralynx .nev event file and extract the contents
     file_path = os.path.abspath(file_path)
     with open(file_path, 'rb') as fid:
@@ -391,7 +380,7 @@ def load_nev(file_path: str):
 
 def parse_subject_nlx_data(ncs_files, eeg_names=None, resp_names=None, ekg_names=None, seeg_names=None, drop_names=None, include_micros: bool = False):
     """Parse subject NLX data from NCS files.
-    
+
     Parameters
     ----------
     ncs_files : list
@@ -408,7 +397,7 @@ def parse_subject_nlx_data(ncs_files, eeg_names=None, resp_names=None, ekg_names
         List of channel names to drop.
     include_micros : bool, optional
         Whether to include microwire data. Default is False.
-    
+
     Returns
     -------
     tuple
@@ -421,9 +410,9 @@ def parse_subject_nlx_data(ncs_files, eeg_names=None, resp_names=None, ekg_names
     seeg_name_set = _normalize_name_set(seeg_names)
     drop_name_set = _normalize_name_set(drop_names)
 
-    signals = [] 
-    srs = [] 
-    ch_name = [] 
+    signals = []
+    srs = []
+    ch_name = []
     ch_type = []
 
     for chan_path in ncs_files:
@@ -449,7 +438,7 @@ def parse_subject_nlx_data(ncs_files, eeg_names=None, resp_names=None, ekg_names
 
         try:
             fdata = load_ncs(chan_path)
-        except IndexError: 
+        except IndexError:
             warnings.warn(f'No data in channel {chan_path}', stacklevel=2)
             continue
 
@@ -459,10 +448,3 @@ def parse_subject_nlx_data(ncs_files, eeg_names=None, resp_names=None, ekg_names
         ch_type.append(channel_type)
 
     return signals, srs, ch_name, ch_type
-
-
-def merge_multiple_ncs_files(ncs_files):
-    """Archived stub — multi-file NCS merge was never finished."""
-    from ._scratch_utils import merge_multiple_ncs_files as _archived
-
-    return _archived(ncs_files)

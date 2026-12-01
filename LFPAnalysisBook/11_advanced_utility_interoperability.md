@@ -2,7 +2,7 @@
 
 ## What this step is for
 
-This chapter explains how the advanced utility modules fit together once you leave the stable prep/analysis spines. Prefer `run_prep` → Epochs handoff → `run_analysis` for typed workflows; use `LFPAnalysis.advanced` (and the modules below) when you need direct control. The goal is not to replace those spines — it is to keep the lower-level stack predictable and swappable.
+This chapter explains how the advanced utility modules fit together once you leave the stable prep/analysis spines. Prefer `run_prep` → Epochs handoff → `run_analysis` for typed workflows; import the modules below directly when you need lower-level control. The goal is not to replace those spines — it is to keep the lower-level stack predictable and swappable.
 
 ## When you should use it
 
@@ -66,7 +66,7 @@ Inspect each handoff, not just the final output:
 - `lfp_preprocess_utils` baseline helpers rely on broadcasting instead of materializing repeated arrays, so you can pass their outputs directly to downstream NumPy-based utilities.
 - `oscillation_utils` surrogate helpers keep deterministic behavior through `rng_seed`.
 - `analysis_utils` ROI lookups cache the packaged atlas table instead of re-reading it on every call.
-- Incomplete stubs (`FOOOF_continuous`, `get_behav_ts`, `laplacian_ref`, …) are soft-archived: importing the old name still works but raises `NotImplementedError` (or warns) and points you at the supported helper.
+- Unsupported old helpers (`FOOOF_continuous`, `get_behav_ts`, `laplacian_ref`, …) were removed outright rather than kept as stubs; use the supported helper named in the migration chapters instead.
 - Parallel util defaults prefer `n_jobs=1` on local machines; pass `n_jobs=-1` explicitly on a cluster.
 - Connectivity seed/target helpers expect electrode columns `label`, `hemisphere`, and `salman_region`.
 

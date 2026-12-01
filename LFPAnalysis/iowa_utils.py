@@ -1,6 +1,9 @@
-import pandas as pd 
-import numpy as np 
-from LFPAnalysis import lfp_preprocess_utils
+"""University of Iowa clinical table helpers (KN / Connection / fsparc)."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
 
 
 def _expand_channel_rows(channel_rows: pd.Series) -> list[int]:
@@ -29,14 +32,26 @@ def _to_lfpx_names(channels) -> list[str]:
     return [f'LFPx{channel}'.lower() for channel in channels]
 
 
+def _strip_nbsp(frame: pd.DataFrame) -> pd.DataFrame:
+    """Strip non-breaking spaces from object/string columns."""
+    cleaned = frame.copy()
+    for column in cleaned.columns:
+        series = cleaned[column]
+        if pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series):
+            cleaned[column] = series.map(
+                lambda value: value.replace('\xa0', ' ').strip() if isinstance(value, str) else value
+            )
+    return cleaned
+
+
 def extract_names_connect_table(connect_table_path: str):
     """Extract channel types from Iowa connection table.
-    
+
     Parameters
     ----------
     connect_table_path : str
         Path to the connection table CSV file.
-    
+
     Returns
     -------
     tuple
@@ -45,12 +60,11 @@ def extract_names_connect_table(connect_table_path: str):
 
     connect_table = pd.read_csv(connect_table_path)
 
-    # Strip spaces from column headers if they have them: 
+    # Strip spaces from column headers if they have them:
     connect_table.rename(columns=lambda x: x.strip(), inplace=True)
+    connect_table = _strip_nbsp(connect_table)
 
     connect_table['Contact Location'] = connect_table['Contact Location'].str.split().str.join(' ')
-
-    # strip \xa0 from all strings in all columns, all rows 
 
     connect_table.dropna(subset=['Code'], inplace=True)
 
@@ -60,7 +74,6 @@ def extract_names_connect_table(connect_table_path: str):
     ekgCode = ['EKG']
     unusedCode = ['UNUSED']
 
-    # relevant_rows = connect_table['NLX-LFPx channel'][~connect_table.Code.isin(respCode+ekgCode+eegCode+unusedCode+refCode)].dropna()
     mask = pd.notna(connect_table['Contact Location']) & connect_table['Contact Location'].str.startswith(('Left', 'Right'))
     relevant_rows = connect_table[mask]['NLX-LFPx channel'].dropna()
     seeg_names = _to_lfpx_names(_expand_channel_rows(relevant_rows))
@@ -79,19 +92,22 @@ def extract_names_connect_table(connect_table_path: str):
 
     return eeg_names, resp_names, ekg_names, seeg_names, drop_names
 
+
 def extract_names_elec_table(elec_table_path: str):
     """Extract channel names from electrode table.
-    
+
     Parameters
     ----------
     elec_table_path : str
         Path to the electrode table file.
-    
+
     Returns
     -------
     list
         List of sEEG channel names.
     """
+    # Lazy import avoids iowa_utils <-> lfp_preprocess_utils circular import.
+    from . import lfp_preprocess_utils
 
     elec_data = lfp_preprocess_utils.load_elec(elec_table_path, site='UI')
 
@@ -100,18 +116,4 @@ def extract_names_elec_table(elec_table_path: str):
     seeg_names = [f'LFPx{ch}'.lower() for ch in seeg_chs]
 
     return seeg_names
-
-def rename_mne_channels(mne_data, location_table_path: str):
-    """Archived incomplete helper — prefer extract_names_connect_table + manual rename.
-
-    Parameters
-    ----------
-    mne_data
-        MNE data object.
-    location_table_path : str
-        Path to the location table CSV file.
-    """
-    from ._scratch_utils import rename_mne_channels as _archived
-
-    return _archived(mne_data, location_table_path)
 

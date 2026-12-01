@@ -20,7 +20,7 @@ The format is based on Keep a Changelog and this project follows Semantic Versio
 ### Changed
 - `ReferenceMethod` / reference registry no longer list unimplemented `laplacian` (was a false-support trap).
 - `EpochConfig` gains `buffer_s` for prep-time epoch padding.
-- Default working dtype for signal and TFR arrays is now `float32` (`WORKING_DTYPE`) to roughly halve RAM on local machines.
+- Raw and Epochs stay `float64` (`WORKING_DTYPE`) for native MNE filtering/saving compatibility; finished TFRs are stored as `float32` (`TFR_DTYPE`) to roughly halve RAM and HDF5 file size.
 - `LoadConfig.preload` now defaults to `False` (lazy / disk-backed loads). Set `preload=True` when you need an immediate in-memory array.
 - `LoadConfig` adds `memmap=True` to document the preferred disk-backed loading path.
 - `make_surrogate_data(..., return_generator=True)` is now the default so surrogate lists are not fully materialized in RAM.

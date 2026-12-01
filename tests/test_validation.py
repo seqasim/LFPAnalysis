@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import pandas as pd
 import pytest
-
 from LFPAnalysis.exceptions import ConfigurationError, DataContractError
 from LFPAnalysis.validation import ensure_supported, validate_required_columns
 from LFPAnalysis.workflow import load_electrode_metadata

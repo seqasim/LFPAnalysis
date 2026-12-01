@@ -44,7 +44,7 @@ Returns `raw_beta`, `raw_p`, `z_beta`, and `z_p` per predictor. Use ≥1000 perm
 
 ### 2. Time-resolved mixed-effects with hierarchical shuffles
 
-`time_resolved_mlm` fits `smf.mixedlm` at each `ts`, then builds a null by shuffling trial labels **within participant** (`shuffle_data_for_mlm`) while preserving electrode structure. Surrogate fits yield `z_beta`, `z_p`, and empirical `count_p`. Timepoints are parallelized with joblib (`n_jobs=-1` by default).
+`time_resolved_mlm` fits `smf.mixedlm` at each `ts`, then builds a null by shuffling trial labels **within participant** (`shuffle_data_for_mlm`) while preserving electrode structure. Surrogate fits yield `z_beta`, `z_p`, and empirical `count_p`. Timepoints can be parallelized with joblib via `n_jobs` (default `n_jobs=1`; pass `n_jobs=-1` explicitly on a cluster).
 
 ```python
 import numpy as np

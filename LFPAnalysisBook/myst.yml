@@ -1,5 +1,7 @@
 # Jupyter Book 2 / MyST site config.
-# Chapter ↔ notebook mapping for tests remains in notebook_map.yml and _toc.yml.
+# Chapter <-> notebook mapping for tests remains in notebook_map.yml; this file's
+# `project.toc` is the single source of truth for book structure (JB1's _config.yml /
+# _toc.yml were removed as obsolete duplicates).
 version: 1
 project:
   id: lfpanalysis-book

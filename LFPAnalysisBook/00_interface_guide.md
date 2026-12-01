@@ -41,22 +41,18 @@ For `run_prep`, the handoff is `prep.epochs` plus `prep.sync` / `prep.electrode_
 
 ### Common mistakes
 
-- importing advanced utilities before trying the stable API
+- importing utility modules directly before trying the stable API
 - putting sync or electrode localization into analysis — those belong in prep
 - using the config dataclasses directly when a builder would do
 - assuming the stable API already covers every old notebook workflow
 
 ### Old-to-new translation note
 
-If you used `make_mne`, `ref_mne`, or `make_epochs` directly in the old repo, read the migration chapters before choosing between the stable API and the compatibility shims.
+If you used `make_mne`, `ref_mne`, or `make_epochs` directly in the old repo, read the migration chapters before choosing between the stable API and the direct utility modules.
 
-## compatibility/legacy shims
+## direct utility modules
 
-Use `LFPAnalysis.legacy` when you need a gentle bridge from old notebook code. These wrappers emit deprecation warnings and point to the new equivalent.
-
-## advanced legacy utilities
-
-Use `LFPAnalysis.advanced` (or the utility modules) only when the stable prep/analysis spines do not yet cover your workflow, especially for connectivity and time-resolved statistics after you already have Epochs.
+Import `lfp_preprocess_utils`, `iowa_utils`, `nlx_utils`, `sync_utils`, `analysis_utils`, `oscillation_utils`, or `statistics_utils` directly only when the stable prep/analysis spines do not yet cover your workflow, especially for connectivity and time-resolved statistics after you already have Epochs.
 
 Read {doc}`11_advanced_utility_interoperability` before chaining utility modules directly. It documents the shared naming, warning, baseline, and surrogate conventions that now span the utility layer.
 
@@ -68,6 +64,6 @@ Read {doc}`11_advanced_utility_interoperability` before chaining utility modules
 - I want PSD or FOOOF: `build_spectral_pipeline_config` / `run_pipeline`, or `build_analysis_config` + `run_analysis` on existing Epochs
 - I want baseline-only on existing Epochs: `build_analysis_config` + `run_analysis`
 - I want beginner Morlet TFR: load saved Epochs with `load_lfp`, then `run_analysis(..., baseline_epochs=...)` for cross-event trialwise baseline (chapter 09)
-- I used the old notebooks: `LFPAnalysis.legacy` plus the migration chapters
+- I used the old notebooks: import `lfp_preprocess_utils` directly, plus the migration chapters
 
 Next step: {doc}`01_installation`

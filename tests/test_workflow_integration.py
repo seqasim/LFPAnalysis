@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
-
 from LFPAnalysis import (
     AnalysisConfig,
     ArtifactConfig,
@@ -30,11 +28,12 @@ from LFPAnalysis import (
     run_pipeline,
 )
 from LFPAnalysis.exceptions import ConfigurationError
+from LFPAnalysis.mne_compat import (
+    ensure_preloaded,
+    get_mne_data_array,
+)
 from LFPAnalysis.schemas import ARTIFACT_EVENT_COLUMNS
 from LFPAnalysis.workflow import (
-    _downcast_mne_data,
-    _ensure_preloaded,
-    _get_data_array,
     load_electrode_metadata,
 )
 
@@ -50,7 +49,7 @@ def test_load_lfp_accepts_raw_object(synthetic_raw):
 def test_make_epochs_creates_expected_number_of_trials(synthetic_raw):
     epochs = make_epochs(
         synthetic_raw,
-        EpochConfig(enabled=True, event_name="demo", event_times=[5.0, 10.0, 15.0], tmin=-0.5, tmax=1.0),
+        EpochConfig(enabled=True, event_name="demo", event_times=[5.0, 10.0, 15.0], tmin=-0.5, tmax=1.0, slope=1.0, offset=0.0),
     )
     assert len(epochs) == 3
     assert epochs.event_id == {"demo": 1}
@@ -73,7 +72,7 @@ def test_run_pipeline_returns_structured_outputs(synthetic_raw):
         reference=ReferenceConfig(method="none"),
         artifact=ArtifactConfig(methods=["custom"], custom_detector=lambda data: {"l1": [0.1]}),
         baseline=BaselineConfig(enabled=False, mode="none"),
-        epoch=EpochConfig(enabled=True, event_name="demo", event_times=[5.0, 10.0, 15.0], tmin=-0.5, tmax=1.0),
+        epoch=EpochConfig(enabled=True, event_name="demo", event_times=[5.0, 10.0, 15.0], tmin=-0.5, tmax=1.0, slope=1.0, offset=0.0),
         spectral=SpectralConfig(enabled=False, method="none"),
     )
     result = run_pipeline(config)
@@ -81,17 +80,18 @@ def test_run_pipeline_returns_structured_outputs(synthetic_raw):
     assert result.raw is None
     assert result.referenced is None
     assert result.epochs is not None
-    assert result.epochs._data.dtype == np.dtype("float32")
+    assert result.epochs._data.dtype == np.dtype("float64")
     assert "custom" in result.artifact_tables
     assert result.metadata["reference_method"] == "none"
-    assert result.metadata["working_dtype"] == "float32"
+    assert result.metadata["working_dtype"] == "float64"
+    assert result.metadata["tfr_dtype"] == "float32"
 
 
 @pytest.mark.integration
-def test_load_lfp_downcasts_to_float32(synthetic_raw):
+def test_load_lfp_preserves_float64(synthetic_raw):
     loaded = load_lfp(LoadConfig(path=synthetic_raw, file_format="mne", preload=True))
     assert loaded.preload
-    assert loaded._data.dtype == np.dtype("float32")
+    assert loaded._data.dtype == np.dtype("float64")
 
 
 @pytest.mark.integration
@@ -108,7 +108,7 @@ def test_run_pipeline_keeps_continuous_when_not_epoching(synthetic_raw):
     assert result.raw is not None
     assert result.referenced is result.raw
     assert result.epochs is None
-    assert result.raw._data.dtype == np.dtype("float32")
+    assert result.raw._data.dtype == np.dtype("float64")
 
 
 @pytest.mark.integration
@@ -128,7 +128,7 @@ def test_load_lfp_reads_epochs_fif(tmp_path, synthetic_epochs):
     synthetic_epochs.save(path, overwrite=True)
     loaded = load_lfp(LoadConfig(path=path, file_format="mne", preload=True))
     assert len(loaded) == len(synthetic_epochs)
-    assert loaded._data.dtype == np.dtype("float32")
+    assert loaded._data.dtype == np.dtype("float64")
 
 
 @pytest.mark.integration
@@ -137,7 +137,7 @@ def test_baseline_lfp_raw_path(synthetic_raw):
         synthetic_raw,
         BaselineConfig(enabled=True, mode="zscore", baseline_window=(0.0, 1.0)),
     )
-    assert baselined._data.dtype == np.dtype("float32")
+    assert baselined._data.dtype == np.dtype("float64")
     assert set(summary["channel"]) == set(synthetic_raw.ch_names)
 
 
@@ -149,47 +149,46 @@ def test_preprocess_lfp_none_returns_identity(synthetic_raw):
 
 @pytest.mark.integration
 def test_detect_artifacts_ied_accepts_float32_raw(synthetic_raw):
-    """MNE filtering requires float64; IED detection must upcast then restore float32 storage."""
+    """Even if an external caller passes float32 Raw, IED detection upcasts its copy safely."""
     synthetic_raw._data = np.asarray(synthetic_raw.get_data(), dtype=np.float32)
-    assert synthetic_raw._data.dtype == np.float32
     tables = detect_artifacts(synthetic_raw, ArtifactConfig(methods=["ied"]))
     assert "ied" in tables
     assert list(tables["ied"].columns) == list(ARTIFACT_EVENT_COLUMNS) or len(tables["ied"].columns) >= 1
     assert synthetic_raw._data.dtype == np.float32
 
 
-@pytest.mark.unit
-def test_filter_mne_object_upcasts_then_restores_working_dtype(synthetic_raw):
-    from LFPAnalysis.mne_compat import filter_mne_object
+@pytest.mark.integration
+def test_tfr_stored_and_saved_as_float32(tmp_path, synthetic_epochs, mne_module):
+    """TFRs are stored and round-tripped on disk as float32 on both same-event and cross-event paths."""
+    freqs = np.array([8.0, 12.0])
+    same_event = run_analysis(
+        synthetic_epochs,
+        AnalysisConfig(
+            baseline=BaselineConfig(enabled=False, mode="none"),
+            spectral=SpectralConfig(enabled=False, method="none"),
+            tfr=TfrConfig(enabled=True, method="morlet", freqs=freqs, n_cycles=3, apply_baseline=True, baseline_mode="zscore"),
+        ),
+    )
+    assert same_event.tfr["power"].data.dtype == np.dtype("float32")
+    assert same_event.metadata["tfr_dtype"] == "float32"
 
-    synthetic_raw._data = np.asarray(synthetic_raw.get_data(), dtype=np.float32)
-    filtered = filter_mne_object(synthetic_raw, 1.0, 40.0, verbose=False)
-    assert filtered._data.dtype.name == "float32"
-    assert synthetic_raw._data.dtype.name == "float32"
+    tfr_path = tmp_path / "sample-tfr.h5"
+    same_event.tfr["power"].save(tfr_path, overwrite=True)
+    reloaded = mne_module.time_frequency.read_tfrs(tfr_path)
+    if isinstance(reloaded, list):
+        reloaded = reloaded[0]
+    assert reloaded.data.dtype == np.dtype("float32")
 
-
-@pytest.mark.unit
-def test_downcast_mne_data_restores_dtype_when_preload_false():
-    """Upcast/downcast must not skip restore just because preload is False."""
-    from types import SimpleNamespace
-
-    from LFPAnalysis.mne_compat import downcast_mne_data, upcast_mne_data
-
-    fake = SimpleNamespace(preload=False, _data=np.ones((2, 10), dtype=np.float32))
-    upcast_mne_data(fake)
-    assert fake._data.dtype == np.float64
-    downcast_mne_data(fake)
-    assert fake._data.dtype.name == "float32"
-
-
-@pytest.mark.unit
-def test_filter_array_upcasts_then_restores_working_dtype():
-    from LFPAnalysis.mne_compat import filter_array
-
-    data = np.random.randn(2, 2000).astype(np.float32)
-    filtered = filter_array(data, 200.0, l_freq=1.0, h_freq=40.0, verbose=False)
-    assert filtered.dtype.name == "float32"
-    assert filtered.shape == data.shape
+    cross_event = run_analysis(
+        synthetic_epochs,
+        AnalysisConfig(
+            baseline=BaselineConfig(enabled=False, mode="none"),
+            spectral=SpectralConfig(enabled=False, method="none"),
+            tfr=TfrConfig(enabled=True, method="morlet", freqs=freqs, n_cycles=3, mask_artifacts=False, uncaptured_z_thresh=False),
+        ),
+        baseline_epochs=synthetic_epochs,
+    )
+    assert cross_event.tfr["power"].data.dtype == np.dtype("float32")
 
 
 @pytest.mark.integration
@@ -197,10 +196,9 @@ def test_detect_artifacts_none_and_helpers(synthetic_raw):
     tables = detect_artifacts(synthetic_raw, ArtifactConfig(methods=["none"]))
     assert "none" in tables
     assert tables["none"].empty
-    arr = _get_data_array(synthetic_raw, copy=True)
-    assert arr.dtype == np.dtype("float32")
-    assert _ensure_preloaded(synthetic_raw) is synthetic_raw
-    assert _downcast_mne_data(synthetic_raw)._data.dtype == np.dtype("float32")
+    arr = get_mne_data_array(synthetic_raw, copy=True)
+    assert arr.dtype == np.dtype("float64")
+    assert ensure_preloaded(synthetic_raw) is synthetic_raw
 
 
 @pytest.mark.integration
@@ -225,6 +223,8 @@ def test_make_epochs_with_metadata_and_disabled(synthetic_raw):
             tmin=-0.2,
             tmax=0.5,
             metadata={"trial": [1, 2]},
+            slope=1.0,
+            offset=0.0,
         ),
     )
     assert len(epochs) == 2
@@ -241,6 +241,8 @@ def test_make_epochs_metadata_mismatch_raises(synthetic_raw):
                 event_name="demo",
                 event_times=[5.0, 10.0],
                 metadata={"trial": [1]},
+                slope=1.0,
+                offset=0.0,
             ),
         )
 
@@ -287,6 +289,7 @@ def test_builder_helpers_cover_edge_paths():
         baseline_mode="zscore",
         event_name="ev",
         event_times=[1.0],
+        events_in_neural_time=True,
     )
     assert spectral.spectral.enabled is True
     assert spectral.epoch.enabled is True
@@ -296,9 +299,9 @@ def test_builder_helpers_cover_edge_paths():
 @pytest.mark.integration
 def test_cross_event_baseline_on_sample_data():
     """End-to-end: baseline feedback_start epochs using baseline_start windows."""
-    import pandas as pd
     from pathlib import Path
 
+    import pandas as pd
     from LFPAnalysis import build_event_locked_pipeline_config
 
     root = Path(__file__).resolve().parents[1]
@@ -314,6 +317,7 @@ def test_cross_event_baseline_on_sample_data():
         tmin=-0.5,
         tmax=1.5,
         metadata={"reward": beh["reward"].tolist()},
+        events_in_neural_time=True,
     )
     result = run_pipeline(config)
     assert result.epochs is not None
@@ -342,7 +346,7 @@ def test_run_analysis_keeps_epochs_raw_when_baseline_enabled(synthetic_epochs):
 def test_preprocess_lfp_car_accepts_missing_electrode_path(synthetic_raw):
     out = preprocess_lfp(synthetic_raw, ReferenceConfig(method="car"))
     assert out is not synthetic_raw
-    assert out._data.dtype == np.float32
+    assert out._data.dtype == np.float64
     assert np.allclose(out.get_data().mean(axis=0), 0.0, atol=1e-6)
 
 
@@ -445,8 +449,8 @@ def test_bipolar_pipeline_derives_referenced_electrode_sheet(mne_module, monkeyp
         return reref
 
     monkeypatch.setattr(
-        "LFPAnalysis.workflow._legacy_preprocess_module",
-        lambda: SimpleNamespace(ref_mne=_fake_ref_mne),
+        "LFPAnalysis.workflow.lfp_preprocess_utils.ref_mne",
+        _fake_ref_mne,
     )
 
     config = build_basic_pipeline_config(

@@ -6,12 +6,13 @@ and site I/O can evolve without rewriting science code.
 
 from __future__ import annotations
 
-from typing import Any
 import warnings
+from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from . import lfp_preprocess_utils
 from .config import (
     WORKING_DTYPE,
     ElectrodeConfig,
@@ -22,9 +23,8 @@ from .config import (
 from .exceptions import ConfigurationError
 from .results import PrepResult
 from .schemas import build_sync_summary, empty_sync_summary
-from .validation import ensure_supported, resolve_existing_path
+from .validation import ensure_supported
 from .workflow import (
-    _legacy_preprocess_module,
     derive_referenced_electrode_df,
     detect_artifacts,
     load_electrode_metadata,
@@ -32,7 +32,6 @@ from .workflow import (
     make_epochs,
     preprocess_lfp,
 )
-
 
 SYNC_SOURCES = {"none", "photodiode", "ttl", "precomputed"}
 
@@ -181,11 +180,7 @@ def synchronize_lfp(data, config: SyncConfig) -> tuple[float, float, dict[str, A
 def _load_electrodes(config: ElectrodeConfig) -> pd.DataFrame | None:
     if not config.load_into_result or config.path is None:
         return None
-    path = resolve_existing_path(config.path, field_name="electrode.path")
-    if config.site == "UI":
-        legacy = _legacy_preprocess_module()
-        return legacy.load_elec(str(path), site="UI")
-    return load_electrode_metadata(path)
+    return load_electrode_metadata(config.path, site=config.site)
 
 
 def _epoch_config_with_sync(epoch: EpochConfig, slope: float, offset: float) -> EpochConfig:
@@ -286,7 +281,6 @@ def _bin_artifact_tables_for_epochs(
 ) -> dict[str, pd.DataFrame]:
     if not epoch.enabled or not epoch.event_times:
         return artifact_tables
-    legacy = _legacy_preprocess_module()
     out = dict(artifact_tables)
     event_times = np.asarray(epoch.event_times, dtype=float)
     event_task_starts = (event_times * float(epoch.slope)) + float(epoch.offset) + float(epoch.tmin)
@@ -301,7 +295,7 @@ def _bin_artifact_tables_for_epochs(
             .apply(lambda series: [float(value) for value in series.to_list()])
             .to_dict()
         )
-        out[f"{method}_task_epoched"] = legacy._bin_channelwise_times_into_behav_evs(
+        out[f"{method}_task_epoched"] = lfp_preprocess_utils._bin_channelwise_times_into_behav_evs(
             chan_map,
             event_task_starts.tolist(),
             event_task_ends.tolist(),
@@ -321,7 +315,7 @@ def _bin_artifact_tables_for_epochs(
                 + float(epoch.baseline_tmax)
                 + float(epoch.buffer_s)
             )
-            out[f"{method}_baseline_epoched"] = legacy._bin_channelwise_times_into_behav_evs(
+            out[f"{method}_baseline_epoched"] = lfp_preprocess_utils._bin_channelwise_times_into_behav_evs(
                 chan_map,
                 bl_starts.tolist(),
                 bl_ends.tolist(),
@@ -353,9 +347,21 @@ def run_prep(config: PrepConfig) -> PrepResult:
 
     if config.sync.enabled:
         slope, offset, sync_details, sync_summary = synchronize_lfp(referenced, config.sync)
-    else:
+    elif config.epoch.enabled:
+        if config.epoch.slope is None or config.epoch.offset is None:
+            raise ConfigurationError(
+                "Epoching requires EpochConfig.slope and EpochConfig.offset when sync is disabled. "
+                "Pass sync parameters from photodiode/TTL (or load_precomputed_sync), "
+                "or set events_in_neural_time=True in the builders when times are already "
+                "in neural recording seconds."
+            )
         slope = float(config.epoch.slope)
         offset = float(config.epoch.offset)
+        sync_details = {}
+        sync_summary = empty_sync_summary()
+    else:
+        slope = 1.0
+        offset = 0.0
         sync_details = {}
         sync_summary = empty_sync_summary()
 

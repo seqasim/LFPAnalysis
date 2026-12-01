@@ -37,7 +37,7 @@ Scaffold Progress:
 
 Before asking questions the docs already answer, skim:
 
-- [docs/AI_CONTEXT.md](../../../docs/AI_CONTEXT.md) — stable vs utility layers
+- [docs/ARCHITECTURE.md](../../../docs/ARCHITECTURE.md) — stable vs utility layers
 - [intake.md](intake.md) — question bank
 - [recipes.md](recipes.md) — recipe menu and canonical sources
 - [notebook-conventions.md](notebook-conventions.md) — PATHS / sample hybrid pattern

@@ -44,6 +44,7 @@ config = build_event_locked_pipeline_config(
     reference_method="none",
     baseline_mode="zscore",
     baseline_window=(-0.5, 0.0),
+    events_in_neural_time=True,  # sample times already neural; else pass slope/offset
     metadata={"reward": beh["reward"].tolist(), "rpe": beh["rpe"].tolist()},
 )
 result = run_pipeline(config)
@@ -53,6 +54,8 @@ result = run_pipeline(config)
 
 - the stable path does not recreate every legacy side effect such as writing artifact CSVs to disk
 - the stable path makes baseline explicit instead of hiding it inside a broader epoching flow
+- sync is required for epoching: pass `slope`/`offset` from photodiode sync (legacy always did), or set `events_in_neural_time=True` when times are already neural
+- epoch count must match non-NaN behavioral trials; silent `TOO_SHORT` drops raise `DataContractError`
 - connectivity remains outside the stable pipeline; cross-event Morlet TFR uses two saved `-epo.fif` files + `load_lfp` + `run_analysis(..., baseline_epochs=...)`
 
 Next step: {doc}`23_translate_tfr_workflow`

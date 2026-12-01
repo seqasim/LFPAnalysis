@@ -19,7 +19,8 @@ from pathlib import Path
 from LFPAnalysis import WORKING_DTYPE, build_basic_pipeline_config, run_pipeline
 
 config = build_basic_pipeline_config(Path("../data/sample_ieeg.fif"), file_format="mne")
-# Defaults favor local machines: preload=False (lazy/disk-backed) and float32 arrays.
+# Defaults favor local machines: preload=False (lazy/disk-backed). Raw/Epochs stay float64
+# for native MNE filtering compatibility; finished TFRs are stored as float32 (`TFR_DTYPE`).
 # Pass preload=True to the builder (or LoadConfig(..., preload=True)) when helpers need RAM.
 result = run_pipeline(config)
 
@@ -56,7 +57,7 @@ Check:
 - Using `sample_ieeg_continuous_rest.fif` when you want the full task recording (that 4-channel file is a lightweight smoke-test clip, not the gambling task)
 - Choosing the wrong `file_format`
 - Trying to reference channels before confirming the loaded channel list
-- Expecting `float64` arrays — the stable workflow now defaults to `float32`
+- Forgetting that `preload=False` is the default — pass `preload=True` when calling helpers that mutate `_data` directly
 
 ## Old-to-new translation note
 

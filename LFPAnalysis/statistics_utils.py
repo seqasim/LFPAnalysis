@@ -1,29 +1,18 @@
-# In this libray I want to write some functions that make certain statistical analyses easier to run 
+# In this libray I want to write some functions that make certain statistical analyses easier to run
 
 import numpy as np
-import pandas as pd 
-import statsmodels.formula.api as smf
-from tqdm import tqdm
+import pandas as pd
 import patsy
+import statsmodels.formula.api as smf
+from joblib import Parallel, delayed
+from scipy import stats
 from statsmodels.api import OLS
 from tqdm import tqdm
-import seaborn as sns
-import matplotlib.pyplot as plt
-from scipy import stats
 
-
-import warnings
-
-
-def fit_permuted_model(y_permuted, X):
-    """Archived OLS helper — prefer ``permutation_regression_zscore``."""
-    from ._scratch_utils import fit_permuted_model as _archived
-
-    return _archived(y_permuted, X)
 
 def permutation_regression_zscore(data: pd.DataFrame, formula: str, n_permutations: int = 1000, plot_res: bool = False):
     """Perform regression with permutation-based z-scores.
-    
+
     Parameters
     ----------
     data : pd.DataFrame
@@ -34,7 +23,7 @@ def permutation_regression_zscore(data: pd.DataFrame, formula: str, n_permutatio
         Number of permutations. Default is 1000.
     plot_res : bool, optional
         Whether to plot results. Default is False.
-    
+
     Returns
     -------
     pd.DataFrame
@@ -43,7 +32,7 @@ def permutation_regression_zscore(data: pd.DataFrame, formula: str, n_permutatio
     # Perform original regression
     y, X = patsy.dmatrices(formula, data, return_type='dataframe')
     original_model = OLS(y, X).fit()
-    
+
     predictor_names = X.columns.tolist()
     results = pd.DataFrame(
         {
@@ -52,10 +41,10 @@ def permutation_regression_zscore(data: pd.DataFrame, formula: str, n_permutatio
             'raw_p': original_model.pvalues.values,
         }
     )
-    
+
     # Prepare data for permutations
     y_values = y.values.ravel()
-    
+
     # Perform permutations
     permuted_params = np.empty((n_permutations, len(predictor_names)), dtype=float)
     for perm_idx in tqdm(range(n_permutations), desc="Permutations"):
@@ -64,12 +53,15 @@ def permutation_regression_zscore(data: pd.DataFrame, formula: str, n_permutatio
 
     surr_means = permuted_params.mean(axis=0)
     surr_stds = permuted_params.std(axis=0, ddof=1)
-    
+    # Guard against zero-variance surrogate distributions (e.g. a predictor
+    # that is constant under permutation) to avoid div-by-zero NaNs/infs.
+    surr_stds = np.where(surr_stds == 0, 1, surr_stds)
+
     # Compute p-values from z-scores
     # p_values = 2 * (1 - stats.norm.cdf(np.abs(z_scores)))
     results['z_beta'] = (results['raw_beta'].to_numpy() - surr_means) / surr_stds
 
-    # twoway z-test 
+    # twoway z-test
 
     results['z_p'] = 2 * (1 - stats.norm.cdf(np.abs(results['z_beta'])))
     # # Prepare results
@@ -80,47 +72,47 @@ def permutation_regression_zscore(data: pd.DataFrame, formula: str, n_permutatio
     #     'Z_Score': z_scores,
     #     'P_Value': p_values
     # })
-    
+
     # Plotting
     # if plot_res:
     #     features = [col for col in X.columns if col != 'Intercept']
     #     n_features = len(features)
     #     fig, axes = plt.subplots(n_features, 1, figsize=(3*n_features, 3*n_features), squeeze=False, dpi=300)
-        
+
     #     for i, feature in enumerate(features):
     #         ax = axes[i, 0]
-            
+
     #         # Plot permuted data first (in black)
     #         for j in range(min(100, n_permutations)):  # Limit to 100 permutations for clarity
     #             sns.regplot(x=X[feature], y=permuted_y_values[j], ax=ax, scatter=False,
     #                         line_kws={'color': 'black', 'alpha': 0.05}, ci=None)
-            
+
     #         # Plot original data (in red)
-    #         sns.regplot(x=X[feature], y=y_values, ax=ax, scatter_kws={'alpha': 0.5}, 
+    #         sns.regplot(x=X[feature], y=y_values, ax=ax, scatter_kws={'alpha': 0.5},
     #                     line_kws={'color': 'red', 'label': 'Original'}, ci=None)
-            
+
     #         # Add z-score and p-value to the plot
     #         orig_param = original_params[i+1]
     #         z_score = z_scores[i+1]
     #         p_value = p_values[i+1]
-    #         ax.text(0.05, 0.95, f'Beta: {orig_param:.2f}\nZ-score: {z_score:.2f}\np-value: {p_value:.3f}', 
-    #                 transform=ax.transAxes, verticalalignment='top', 
+    #         ax.text(0.05, 0.95, f'Beta: {orig_param:.2f}\nZ-score: {z_score:.2f}\np-value: {p_value:.3f}',
+    #                 transform=ax.transAxes, verticalalignment='top',
     #                 bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
-            
+
     #         ax.set_title(f'{feature} vs y')
     #         ax.legend()
-            
+
     #         # Despine the plot
     #         sns.despine(ax=ax)
-        
+
     #     plt.tight_layout()
     #     plt.show()
-    
+
     return results
 
 def shuffle_data_for_mlm(df: pd.DataFrame, y: str = 'tfr', lower_group: str = 'unique_label', higher_group: str = 'participant', trial_key: str = 'trial'):
     """Shuffle data for mixed-effects models preserving hierarchical structure.
-    
+
     Parameters
     ----------
     df : pd.DataFrame
@@ -133,7 +125,7 @@ def shuffle_data_for_mlm(df: pd.DataFrame, y: str = 'tfr', lower_group: str = 'u
         Name of higher-level grouping variable. Default is 'participant'.
     trial_key : str, optional
         Name of trial identifier variable. Default is 'trial'.
-    
+
     Returns
     -------
     pd.DataFrame
@@ -180,7 +172,7 @@ def shuffle_data_for_mlm(df: pd.DataFrame, y: str = 'tfr', lower_group: str = 'u
 
 def generate_surrogate_results(df: pd.DataFrame, formula: str = 'tfr ~ 1 + zrpe*phit', y: str = 'tfr', lower_group: str = 'unique_label', higher_group: str = 'participant', trial_key: str = 'trial', n_permutations: int = 100):
     """Generate surrogate estimates for mixed-effects model.
-    
+
     Parameters
     ----------
     df : pd.DataFrame
@@ -197,7 +189,7 @@ def generate_surrogate_results(df: pd.DataFrame, formula: str = 'tfr ~ 1 + zrpe*
         Name of trial identifier variable. Default is 'trial'.
     n_permutations : int, optional
         Number of surrogate estimates. Default is 100.
-    
+
     Returns
     -------
     list
@@ -205,103 +197,35 @@ def generate_surrogate_results(df: pd.DataFrame, formula: str = 'tfr ~ 1 + zrpe*
     """
 
     surr_results = []
-    
+
     for _ in range(n_permutations):
-        surr_df = shuffle_data_for_mlm(df, 
-                                       y, 
+        surr_df = shuffle_data_for_mlm(df,
+                                       y,
                                        lower_group,
-                                       higher_group, 
+                                       higher_group,
                                        trial_key)
-        
-        surr_model = smf.mixedlm(formula, 
-                                 data=surr_df, 
+
+        surr_model = smf.mixedlm(formula,
+                                 data=surr_df,
                                  groups=surr_df[lower_group]).fit()
-        
+
         surr_result = pd.DataFrame(surr_model.params).rename(columns={0:'Surrogate_Estimate'})
         surr_results.append(surr_result.reset_index())
-    
+
     return surr_results
 
-def time_resolved_regression_single_channel(smoothed_df: pd.DataFrame = None, y: str = 'tfr', formula: str = '1 + zrpe*phit', permute: bool = False, n_permutations: int = 100):
-    """Run time-resolved regression for single channel.
-
-    Prefer ``time_resolved_mlm`` for hierarchical designs. This helper is lightly
-    maintained.
-
-    Parameters
-    ----------
-    smoothed_df : pd.DataFrame, optional
-        DataFrame with time-varying neural data.
-    y : str, optional
-        Name of dependent variable. Default is 'tfr'.
-    formula : str, optional
-        Regression formula. Default is '1 + zrpe*phit'.
-    permute : bool, optional
-        Whether to use permutation testing. Default is False.
-    n_permutations : int, optional
-        Number of permutations. Default is 100.
-
-    Returns
-    -------
-    pd.DataFrame
-        Results DataFrame with regression statistics.
-    """
-    warnings.warn(
-        "`time_resolved_regression_single_channel` is lightly maintained; "
-        "prefer `time_resolved_mlm` for hierarchical models.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-
-    all_res = []
-    # write the regression formula
-    for ts in smoothed_df.ts.unique():
-        model_df  = smoothed_df[smoothed_df.ts==ts]
-        if permute:
-            results = permutation_regression_zscore(model_df,
-            formula,
-            n_permutations=n_permutations, 
-            plot_res=False)
-            results['ts'] = ts
-        else:
-            y, X = patsy.dmatrices(formula, model_df, return_type='dataframe')
-            original_model = OLS(y, X).fit()
-            # Prepare results
-            # Convert results to DataFrame
-            results = pd.DataFrame(original_model.params).rename(columns={0:'raw_beta'})
-            results['raw_bse'] = original_model.bse.values
-            results['raw_p'] = original_model.pvalues.values
-            results = results.reset_index().rename(columns={'index':'parameter'})
-
-        all_res.append(results)
-        
-    all_res = pd.concat(all_res)
-
-    # if smooth: # assign the timestamp to the middle of each bin in samples
-    #     for ts_i in all_res.ts.unique():
-    #         all_res.loc[all_res.ts==ts_i, 'ts'] = midpoints[ts_i] * (1000/sr)
-    # else:
-    #     all_res['ts'] = all_res['ts'] * (1000/sr)
-
-    return all_res
-
-
-from joblib import Parallel, delayed
-import pandas as pd
-import numpy as np
-from scipy import stats
-import statsmodels.formula.api as smf
-from tqdm import tqdm
-
-def process_single_timepoint(ts, smoothed_df: pd.DataFrame, formula: str, lower_group: str, y: str, higher_group: str, trial_key: str, n_permutations: int):
+def process_single_timepoint(ts, model_df: pd.DataFrame, formula: str, lower_group: str, y: str, higher_group: str, trial_key: str, n_permutations: int):
     """Process single timepoint for mixed-effects model.
-    
+
     Parameters
     ----------
     ts
         Timepoint value.
-    smoothed_df : pd.DataFrame
-        DataFrame with time-varying data.
+    model_df : pd.DataFrame
+        DataFrame already filtered to rows for this single timepoint (``ts``).
+        Callers (e.g. ``time_resolved_mlm``) should pre-slice by ``ts`` before
+        dispatching to parallel workers, so each worker only receives/pickles
+        the rows it actually needs instead of the full ``smoothed_df``.
     formula : str
         Mixed-effects model formula.
     lower_group : str
@@ -314,23 +238,22 @@ def process_single_timepoint(ts, smoothed_df: pd.DataFrame, formula: str, lower_
         Trial identifier variable.
     n_permutations : int
         Number of permutations.
-    
+
     Returns
     -------
     pd.DataFrame
         Results DataFrame for this timepoint.
     """
-    model_df = smoothed_df[smoothed_df.ts == ts]
-    test_model = smf.mixedlm(formula, 
-                             data=model_df, 
+    test_model = smf.mixedlm(formula,
+                             data=model_df,
                              groups=model_df[lower_group]).fit()
-    
+
     # Convert results to DataFrame
     results = pd.DataFrame(test_model.params).rename(columns={0: 'raw_beta'})
     results['raw_bse'] = test_model.bse.values
     results['raw_p'] = test_model.pvalues.values
     results = results.reset_index().rename(columns={'index': 'parameter'})
-    
+
     # Vectorized surrogate generation
     surr_results = generate_surrogate_results(model_df,
                                                formula=formula,
@@ -339,13 +262,13 @@ def process_single_timepoint(ts, smoothed_df: pd.DataFrame, formula: str, lower_
                                                higher_group=higher_group,
                                                trial_key=trial_key,
                                                n_permutations=n_permutations)
-    
+
     surr_df = pd.concat(surr_results)
-    
+
     # Compute mean and standard deviation of surrogate estimates
     surr_means = surr_df.groupby('index')['Surrogate_Estimate'].mean()
     surr_stds = surr_df.groupby('index')['Surrogate_Estimate'].std()
-    
+
     # Compute empirical p-values
 
     zscores = test_model.params.copy()
@@ -354,15 +277,15 @@ def process_single_timepoint(ts, smoothed_df: pd.DataFrame, formula: str, lower_
         zscores[predictor] = (test_model.params[predictor] - surr_means[predictor]) / surr_stds[predictor]
         results.loc[results.parameter==predictor, 'z_p'] = 2 * (1 - stats.norm.cdf(np.abs(zscores[predictor])))
         results.loc[results.parameter==predictor, 'z_beta'] = zscores[predictor]
-        results.loc[results.parameter==predictor, 'count_p'] = np.sum(np.abs(surr_df.loc[surr_df['index'] == predictor, 'Surrogate_Estimate']) > 
+        results.loc[results.parameter==predictor, 'count_p'] = np.sum(np.abs(surr_df.loc[surr_df['index'] == predictor, 'Surrogate_Estimate']) >
                 np.abs(test_model.params[predictor]), axis=0) / n_permutations
     results['ts'] = ts
-        
+
     return results
 
 def time_resolved_mlm(smoothed_df: pd.DataFrame, y: str = 'tfr', formula: str = 'tfr ~ 1 + zrpe*phit', lower_group: str = 'unique_label', higher_group: str = 'participant', trial_key: str = 'trial', n_permutations: int = 100, n_jobs: int = 1):
     """Run time-resolved mixed-effects model with parallelization.
-    
+
     Parameters
     ----------
     smoothed_df : pd.DataFrame
@@ -394,19 +317,25 @@ def time_resolved_mlm(smoothed_df: pd.DataFrame, y: str = 'tfr', formula: str = 
     the caller sets a global NumPy seed.
     """
     unique_ts = smoothed_df.ts.unique()
-    
+
+    # Pre-slice by `ts` once, up front, in the main process. Otherwise the
+    # *entire* smoothed_df would be pickled and sent to every parallel
+    # worker (n_jobs != 1 uses separate processes), which is wasteful when
+    # each worker only needs its own timepoint's rows.
+    ts_frames = {ts: smoothed_df.loc[smoothed_df.ts == ts].copy() for ts in unique_ts}
+
     # Initialize tqdm for progress bar
     with tqdm(total=len(unique_ts), desc="Processing timepoints") as progress_bar:
         results = Parallel(n_jobs=n_jobs)(
             delayed(process_single_timepoint)(
-                ts, smoothed_df, formula, lower_group, y, higher_group, trial_key, n_permutations
+                ts, ts_frames[ts], formula, lower_group, y, higher_group, trial_key, n_permutations
             ) for ts in unique_ts
         )
         progress_bar.update(len(unique_ts))
-    
+
     # Combine results
     all_res = pd.concat(results)
-    
+
     return all_res
 
 

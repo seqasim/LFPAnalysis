@@ -26,7 +26,10 @@ pytest -m "unit and not optional_dep"
 ## CI-equivalent test command
 
 ```bash
-pytest -m "not notebook and not slow" --cov=LFPAnalysis.workflow --cov-fail-under=80
+pytest -m "not notebook and not slow" \
+  --cov=LFPAnalysis.workflow --cov=LFPAnalysis.prep \
+  --cov=LFPAnalysis.builders --cov=LFPAnalysis.mne_compat \
+  --cov-fail-under=80
 ```
 
 ## Fixture rules

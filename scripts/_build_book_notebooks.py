@@ -249,6 +249,7 @@ NOTEBOOKS["worked-examples/07_first_epoching_run.ipynb"] = nb(
             "    baseline_window=(-0.5, 0.0),\n"
             "    tmin=-0.5,\n"
             "    tmax=1.5,\n"
+            "    events_in_neural_time=True,\n"
             "    metadata={'reward': beh['reward'].tolist(), 'rpe': beh['rpe'].tolist()},\n"
             ")\n"
             "result = run_pipeline(config)\n"
@@ -290,6 +291,7 @@ NOTEBOOKS["worked-examples/07_first_epoching_run.ipynb"] = nb(
             "    baseline_window=(-0.5, 0.0),\n"
             "    tmin=-0.5,\n"
             "    tmax=1.5,\n"
+            "    events_in_neural_time=True,\n"
             "    metadata={'reward': beh['reward'].tolist(), 'rpe': beh['rpe'].tolist()},\n"
             ")\n"
             "cross = run_pipeline(cross_config)\n"
@@ -654,13 +656,13 @@ NOTEBOOKS["worked-examples/22_migrating_condensed_notebook.ipynb"] = nb(
         md(
             "# Worked Example: Migrating the Condensed Notebook\n\n"
             "## Goal\n"
-            "Compare stable API epoching with real `feedback_start` times against the legacy shim.\n"
+            "Compare stable API epoching with real `feedback_start` times against the direct "
+            "`lfp_preprocess_utils.make_epochs` call.\n"
         ),
         code(
-            "import warnings\n"
             "import pandas as pd\n"
             "from pathlib import Path\n"
-            "from LFPAnalysis import build_basic_pipeline_config, run_pipeline, legacy\n\n"
+            "from LFPAnalysis import build_basic_pipeline_config, run_pipeline, lfp_preprocess_utils\n\n"
             "beh = pd.read_csv(Path('../../data/sample_beh.csv'))\n"
             "config = build_basic_pipeline_config(Path('../../data/sample_ieeg.fif'), file_format='mne')\n"
             "result = run_pipeline(config)\n"
@@ -668,18 +670,16 @@ NOTEBOOKS["worked-examples/22_migrating_condensed_notebook.ipynb"] = nb(
             tags=["worked"],
         ),
         code(
-            "with warnings.catch_warnings(record=True) as caught:\n"
-            "    warnings.simplefilter('always')\n"
-            "    epochs = legacy.make_epochs(\n"
-            "        load_path='../../data/sample_ieeg_bp.fif',\n"
-            "        behav_name='feedback_start',\n"
-            "        behav_times=beh['feedback_start'].tolist()[:5],\n"
-            "        ev_start_s=0.5,\n"
-            "        ev_end_s=1.5,\n"
-            "    )\n"
-            "    print('Legacy epochs:', len(epochs), 'trials (first 5 for speed)')\n"
-            "    if caught:\n"
-            "        print('Deprecation:', caught[0].message)",
+            "epochs = lfp_preprocess_utils.make_epochs(\n"
+            "    load_path='../../data/sample_ieeg_bp.fif',\n"
+            "    slope=1.0,\n"
+            "    offset=0.0,  # feedback_start times are already neural seconds\n"
+            "    behav_name='feedback_start',\n"
+            "    behav_times=beh['feedback_start'].tolist()[:5],\n"
+            "    ev_start_s=0.5,\n"
+            "    ev_end_s=1.5,\n"
+            ")\n"
+            "print('Direct lfp_preprocess_utils epochs:', len(epochs), 'trials (first 5 for speed)')",
             tags=["worked"],
         ),
         md(
@@ -838,13 +838,17 @@ def main() -> None:
     for rel, notebook in NOTEBOOKS.items():
         write_nb(BOOK / rel, notebook)
         print(f"Wrote {rel}")
-    # Remove superseded numeric prefixes that no longer match chapter numbers.
+    # Remove superseded chapter-numbered notebooks that no longer match keep list.
+    # Leave local / gitignored notebooks (e.g. inspect_edf.ipynb) alone.
     worked = BOOK / "worked-examples"
     keep = {Path(rel).name for rel in NOTEBOOKS if rel.startswith("worked-examples/")}
     for path in worked.glob("*.ipynb"):
-        if path.name not in keep:
-            path.unlink()
-            print(f"Removed stale {path.relative_to(BOOK)}")
+        if path.name in keep:
+            continue
+        if not path.name[0].isdigit():
+            continue
+        path.unlink()
+        print(f"Removed stale {path.relative_to(BOOK)}")
 
 
 if __name__ == "__main__":

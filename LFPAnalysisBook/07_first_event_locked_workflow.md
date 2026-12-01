@@ -31,6 +31,7 @@ config = build_event_locked_pipeline_config(
     tmin=-0.5,
     tmax=1.5,
     buffer_s=1.0,
+    events_in_neural_time=True,  # sample_beh times are already neural seconds
     metadata={
         "reward": beh["reward"].tolist(),
         "rpe": beh["rpe"].tolist(),
@@ -60,6 +61,7 @@ task = run_pipeline(
         tmin=-0.5,
         tmax=1.5,
         buffer_s=1.0,
+        events_in_neural_time=True,
         metadata={"reward": beh["reward"].tolist(), "rpe": beh["rpe"].tolist()},
     )
 )
@@ -75,6 +77,7 @@ baseline = run_pipeline(
         tmin=-0.5,
         tmax=0.0,
         buffer_s=1.0,
+        events_in_neural_time=True,
         metadata={"reward": beh["reward"].tolist(), "rpe": beh["rpe"].tolist()},
     )
 )
@@ -96,11 +99,12 @@ Alternative in-memory path: pass `baseline_event_times` in one `run_pipeline` ca
 - Passing milliseconds instead of seconds
 - Using hardcoded demo times `[5.0, 10.0, 15.0]` instead of real `feedback_start` values
 - Forgetting `metadata` keys must match `event_times` length
+- Omitting sync: real logs need `slope`/`offset` (or `load_precomputed_sync`); sample data needs `events_in_neural_time=True`
 - Cropping voltage epochs before TFR (drop buffers on the TFR power axis in chapter 09 instead)
 - Expecting voltage-domain baselining in this chapter (removed by design)
 
 ## Old-to-new translation note
 
-This replaces the old `make_epochs(...)` pattern for creating event-locked epochs with metadata. Legacy-style normalization now occurs in chapter 09 at the TFR stage.
+This replaces the old `make_epochs(...)` pattern for creating event-locked epochs with metadata. Legacy-style normalization now occurs in chapter 09 at the TFR stage. Epoch count must match the number of non-NaN behavioral times after sync; out-of-recording events raise instead of silent drop.
 
 Next step: {doc}`08_first_psd_and_fooof`

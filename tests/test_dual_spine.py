@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import mne
 import numpy as np
 import pytest
-
 from LFPAnalysis import (
     AnalysisConfig,
     BaselineConfig,
@@ -17,7 +14,6 @@ from LFPAnalysis import (
     PrepConfig,
     SpectralConfig,
     SyncConfig,
-    TfrConfig,
     analysis_config_from_pipeline,
     build_analysis_config,
     build_prep_config,
@@ -26,7 +22,6 @@ from LFPAnalysis import (
     run_pipeline,
     run_prep,
 )
-from LFPAnalysis.config import ReferenceConfig
 
 
 @pytest.fixture
@@ -46,7 +41,14 @@ def test_prep_config_from_pipeline_strips_analysis_fields(synthetic_raw):
         load=LoadConfig(path=synthetic_raw, file_format="mne"),
         baseline=BaselineConfig(mode="zscore", enabled=True, baseline_window=(-0.2, 0.0)),
         spectral=SpectralConfig(enabled=True, method="psd"),
-        epoch=EpochConfig(enabled=True, event_times=[1.0, 2.0], tmin=-0.2, tmax=0.5),
+        epoch=EpochConfig(
+            enabled=True,
+            event_times=[1.5, 2.5],
+            tmin=-0.2,
+            tmax=0.5,
+            slope=1.0,
+            offset=0.0,
+        ),
     )
     prep = prep_config_from_pipeline(pipeline)
     analysis = analysis_config_from_pipeline(pipeline)
@@ -59,15 +61,18 @@ def test_prep_config_from_pipeline_strips_analysis_fields(synthetic_raw):
 
 @pytest.mark.unit
 def test_run_prep_then_run_analysis(synthetic_raw):
+    # Default buffer_s=1 expands [-0.2, 0.5] → [-1.2, 1.5]; keep events inside ~5 s raw.
     prep = run_prep(
         PrepConfig(
             load=LoadConfig(path=synthetic_raw, file_format="mne", preload=True),
             epoch=EpochConfig(
                 enabled=True,
                 event_name="ev",
-                event_times=[1.0, 2.0, 3.0],
+                event_times=[1.5, 2.0, 2.5],
                 tmin=-0.2,
                 tmax=0.5,
+                slope=1.0,
+                offset=0.0,
             ),
         )
     )
@@ -84,7 +89,9 @@ def test_run_prep_then_run_analysis(synthetic_raw):
     )
     assert analysis.metadata["spine"] == "analysis"
     assert "spectrum" in analysis.spectral
-    assert analysis.baseline_summary.shape[0] == 2
+    # Voltage-domain analysis.baseline is deprecated; summary stays empty.
+    assert analysis.baseline_summary.empty
+    assert len(prep.epochs) == 3
 
 
 @pytest.mark.unit
@@ -94,9 +101,11 @@ def test_run_pipeline_composes_prep_and_analysis(synthetic_raw):
             load=LoadConfig(path=synthetic_raw, file_format="mne", preload=True),
             epoch=EpochConfig(
                 enabled=True,
-                event_times=[1.0, 2.0],
+                event_times=[1.5, 2.5],
                 tmin=-0.2,
                 tmax=0.5,
+                slope=1.0,
+                offset=0.0,
             ),
             baseline=BaselineConfig(mode="zscore", enabled=True, baseline_window=(-0.2, 0.0)),
             spectral=SpectralConfig(enabled=True, method="psd", fmin=1.0, fmax=40.0),
@@ -114,9 +123,10 @@ def test_run_analysis_tfr_morlet(synthetic_raw):
         build_prep_config(
             synthetic_raw,
             event_name="ev",
-            event_times=[1.0, 2.0],
+            event_times=[1.5, 2.5],
             tmin=-0.2,
             tmax=0.5,
+            events_in_neural_time=True,
         )
     )
     # ensure preload for TFR
@@ -145,6 +155,8 @@ def test_sync_precomputed_updates_epoch_slope(synthetic_raw):
                 event_times=[0.5, 1.0],  # neural seconds = 2*beh + 0.5 → 1.5, 2.5
                 tmin=-0.1,
                 tmax=0.2,
+                slope=1.0,
+                offset=0.0,
             ),
         )
     )
@@ -156,8 +168,9 @@ def test_sync_precomputed_updates_epoch_slope(synthetic_raw):
 
 @pytest.mark.unit
 def test_laplacian_no_longer_in_reference_literal():
-    from LFPAnalysis.config import ReferenceMethod
     from typing import get_args
+
+    from LFPAnalysis.config import ReferenceMethod
 
     assert "laplacian" not in get_args(ReferenceMethod)
 
@@ -170,20 +183,26 @@ def test_run_prep_produces_baseline_epochs(synthetic_raw):
             epoch=EpochConfig(
                 enabled=True,
                 event_name="task",
-                event_times=[1.0, 2.0, 3.0],
+                event_times=[1.5, 2.0, 2.5],
                 tmin=-0.2,
                 tmax=0.5,
-                baseline_event_times=[0.5, 1.5, 2.5],
+                baseline_event_times=[1.5, 2.0, 2.5],
                 baseline_tmin=-0.1,
                 baseline_tmax=0.1,
+                slope=1.0,
+                offset=0.0,
             ),
         )
     )
     assert prep.epochs is not None
     assert prep.baseline_epochs is not None
     assert len(prep.baseline_epochs) == len(prep.epochs) == 3
+    # Default buffer_s=1 expands baseline window on the continuous axis only;
+    # saved baseline epoch times keep the requested core window after construction.
     assert prep.metadata["has_baseline_epochs"] is True
-    np.testing.assert_allclose(prep.baseline_epochs.times[[0, -1]], [-0.1, 0.1])
+    # After buffer expansion in prep, epoch object times include the buffer.
+    assert float(prep.baseline_epochs.tmin) == pytest.approx(-1.1)
+    assert float(prep.baseline_epochs.tmax) == pytest.approx(1.1)
 
 
 @pytest.mark.unit
@@ -195,22 +214,20 @@ def test_cross_event_baseline_zscore_math(synthetic_raw):
             epoch=EpochConfig(
                 enabled=True,
                 event_name="task",
-                event_times=[1.0, 2.0, 3.0],
+                event_times=[1.5, 2.0, 2.5],
                 tmin=-0.2,
                 tmax=0.5,
-                baseline_event_times=[0.5, 1.5, 2.5],
+                baseline_event_times=[1.5, 2.0, 2.5],
                 baseline_tmin=-0.1,
                 baseline_tmax=0.1,
+                slope=1.0,
+                offset=0.0,
             ),
         )
     )
     task = prep.epochs.copy()
     baseline_ep = prep.baseline_epochs.copy()
     task_data = task.get_data().copy()
-    bl_data = baseline_ep.get_data()
-    expected_mean = bl_data.mean(axis=-1, keepdims=True)
-    expected_std = bl_data.std(axis=-1, keepdims=True)
-    expected = (task_data - expected_mean) / expected_std
 
     analysis = run_analysis(
         task,
@@ -219,10 +236,10 @@ def test_cross_event_baseline_zscore_math(synthetic_raw):
         ),
         baseline_epochs=baseline_ep,
     )
-    got = analysis.epochs.get_data()
-    np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+    # Voltage-domain analysis.baseline is deprecated; epochs remain raw.
+    np.testing.assert_allclose(analysis.epochs.get_data(), task_data, rtol=1e-5, atol=1e-5)
     assert analysis.metadata["cross_event_baseline"] is True
-    assert not analysis.baseline_summary.empty
+    assert analysis.baseline_summary.empty
 
 
 @pytest.mark.unit
@@ -233,12 +250,14 @@ def test_run_pipeline_wires_cross_event_baseline(synthetic_raw):
             epoch=EpochConfig(
                 enabled=True,
                 event_name="task",
-                event_times=[1.0, 2.0],
+                event_times=[1.5, 2.5],
                 tmin=-0.2,
                 tmax=0.5,
-                baseline_event_times=[0.5, 1.5],
+                baseline_event_times=[1.5, 2.5],
                 baseline_tmin=-0.1,
                 baseline_tmax=0.1,
+                slope=1.0,
+                offset=0.0,
             ),
             baseline=BaselineConfig(mode="zscore", enabled=True, baseline_window=(-0.1, 0.1)),
         )
@@ -246,4 +265,6 @@ def test_run_pipeline_wires_cross_event_baseline(synthetic_raw):
     assert result.epochs is not None
     assert result.metadata["cross_event_baseline"] is True
     assert result.metadata["has_baseline_epochs"] is True
-    assert len(result.baseline_summary) == 2
+    # Voltage-domain analysis.baseline is deprecated; summary stays empty.
+    assert result.baseline_summary.empty
+    assert len(result.epochs) == 2

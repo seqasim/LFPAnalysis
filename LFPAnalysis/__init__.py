@@ -6,9 +6,9 @@ from .builders import (
     build_event_locked_pipeline_config,
     build_prep_config,
     build_spectral_pipeline_config,
-    build_tutorial_pipeline_config,
 )
 from .config import (
+    TFR_DTYPE,
     WORKING_DTYPE,
     AnalysisConfig,
     ArtifactConfig,
@@ -41,6 +41,7 @@ from .schemas import (
     SYNC_SUMMARY_COLUMNS,
     TFR_METADATA_COLUMNS,
 )
+from .validation import assert_epochs_match_event_count
 from .workflow import (
     baseline_lfp,
     compute_spectral_features,
@@ -49,10 +50,14 @@ from .workflow import (
     detect_artifacts,
     load_electrode_metadata,
     load_lfp,
+    load_precomputed_sync,
     make_epochs,
     preprocess_lfp,
+    resolve_reference_bad_channels,
+    resolve_reference_canonical_channels,
     run_analysis,
     run_pipeline,
+    validate_electrode_df_matches_channels,
 )
 
 __all__ = [
@@ -77,7 +82,6 @@ __all__ = [
     "build_event_locked_pipeline_config",
     "build_prep_config",
     "build_spectral_pipeline_config",
-    "build_tutorial_pipeline_config",
     "ConfigurationError",
     "DataContractError",
     "LFPAnalysisError",
@@ -87,6 +91,7 @@ __all__ = [
     "PipelineResult",
     "ReferenceConfig",
     "SpectralConfig",
+    "TFR_DTYPE",
     "WORKING_DTYPE",
     "analysis_config_from_pipeline",
     "baseline_lfp",
@@ -96,11 +101,16 @@ __all__ = [
     "detect_artifacts",
     "load_electrode_metadata",
     "load_lfp",
+    "load_precomputed_sync",
     "make_epochs",
+    "assert_epochs_match_event_count",
     "prep_config_from_pipeline",
     "preprocess_lfp",
     "run_analysis",
     "run_pipeline",
     "run_prep",
+    "resolve_reference_bad_channels",
+    "resolve_reference_canonical_channels",
     "synchronize_lfp",
+    "validate_electrode_df_matches_channels",
 ]

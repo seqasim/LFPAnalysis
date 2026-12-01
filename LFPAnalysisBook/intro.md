@@ -15,7 +15,7 @@ Choose this path if you previously worked from `scripts/Condensed Notebook.ipynb
 You will learn:
 
 - how the refactored repo is organized
-- which old entry points now have compatibility shims
+- which old entry points map onto the stable API vs. direct utility-module calls
 - how to translate the condensed notebook, TFR workflow, and connectivity workflow
 - which workflows are still advanced or legacy-only
 
@@ -34,8 +34,7 @@ Start that track at {doc}`12_anatomy_and_roi_assignment` after finishing the beg
 ## Interface taxonomy
 
 - `stable beginner-facing API`: typed configs, convenience builders, and `run_pipeline`
-- `compatibility/legacy shims`: `LFPAnalysis.legacy`
-- `advanced legacy utility modules`: `lfp_preprocess_utils`, `analysis_utils`, `oscillation_utils`, and related helpers
+- `direct utility modules`: `lfp_preprocess_utils`, `iowa_utils`, `nlx_utils`, `sync_utils`, `analysis_utils`, `oscillation_utils`, `statistics_utils`, and related helpers (no wrapper layer; import and call directly)
 
 ## Where to start
 

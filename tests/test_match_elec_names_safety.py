@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import pandas as pd
 import pytest
-
-from LFPAnalysis.analysis_utils import FOOOF_continuous
 from LFPAnalysis.lfp_preprocess_utils import match_elec_names
 
 
@@ -27,8 +25,3 @@ def test_match_elec_names_happy_path_exact_overlap():
     assert new_names == ["ra1", "ra2"]
     assert unmatched_seeg == []
 
-
-def test_archived_stub_raises_not_implemented():
-    with pytest.warns(DeprecationWarning):
-        with pytest.raises(NotImplementedError):
-            FOOOF_continuous([1.0, 2.0])

@@ -1,23 +1,19 @@
-import numpy as np
-import pandas as pd
-import numpy.matlib
-import scipy.io as sio
-from pathlib import Path
-import statsmodels.api as sm
-from scipy.stats.distributions import chi2
-import mne
-from scipy.signal import hilbert
-from mne.filter import next_fast_len
-from joblib import delayed, Parallel
 import os
-from typing import Union, Tuple, List, Optional, Dict, Any, Generator
-from mne.time_frequency import EpochsTFR, EpochsTFRArray
-
-import scipy.special
 import warnings
-import scipy as sp
+from typing import Generator, List, Optional, Tuple, Union
 
-from matplotlib import pyplot as plt
+import mne
+import numpy as np
+import numpy.matlib
+import pandas as pd
+import scipy as sp
+import scipy.special
+import statsmodels.api as sm
+from joblib import Parallel, delayed
+from mne.filter import next_fast_len
+from mne.time_frequency import EpochsTFR, EpochsTFRArray
+from scipy.signal import hilbert
+from scipy.stats.distributions import chi2
 
 from .validation import ensure_dependency
 
@@ -52,18 +48,72 @@ phase_slope_index = None
 spectral_connectivity_epochs = None
 spectral_connectivity_time = None
 
-# Helper functions 
+
+def _crop_buffer_seconds(
+    power_or_epochs: Optional[Union["mne.Epochs", np.ndarray]],
+    buf_ms: Union[int, float, Tuple[float, float], List[float]],
+    sfreq: Optional[float] = None,
+) -> Union["mne.Epochs", np.ndarray, Tuple[float, float]]:
+    """Trim a start/end time buffer from ``power_or_epochs``.
+
+    ``buf_ms`` may be a scalar (symmetric buffer applied to both edges) or a
+    2-element ``(start, end)`` tuple/list for an asymmetric buffer. Values
+    are always converted from milliseconds to seconds using true (float)
+    division -- ``float(buf_ms) / 1000.0`` -- NOT ``int()`` truncation, so
+    sub-second buffers (e.g. 500 ms) are not silently rounded away to zero.
+
+    - If ``power_or_epochs`` exposes a ``.crop()`` method (an MNE
+      ``Epochs``/``Evoked``/TFR-like object), a *copy* is cropped and
+      returned so the caller's object is never mutated in place.
+    - If ``power_or_epochs`` is a raw ``np.ndarray`` (e.g. a connectivity or
+      power array shaped ``(n_events, n_times)``), ``sfreq`` must be given
+      and a cropped *copy* of the array is returned.
+    - If ``power_or_epochs`` is ``None``, the ``(start_s, end_s)`` buffer in
+      seconds is returned directly, for callers that only need the buffer
+      duration (e.g. to pad a ``time_window`` before cropping themselves).
+    """
+    if isinstance(buf_ms, (tuple, list)):
+        start_s = float(buf_ms[0]) / 1000.0
+        end_s = float(buf_ms[1]) / 1000.0
+    else:
+        start_s = end_s = float(buf_ms) / 1000.0
+
+    if power_or_epochs is None:
+        return start_s, end_s
+
+    if hasattr(power_or_epochs, "crop"):
+        cropped = power_or_epochs.copy()
+        cropped.crop(tmin=cropped.tmin + start_s, tmax=cropped.tmax - end_s)
+        return cropped
+
+    if sfreq is None:
+        raise ValueError("sfreq is required to crop a raw array buffer.")
+    data = power_or_epochs.copy()
+    buf_rs = int(round(start_s * sfreq))
+    buf_re = int(round(end_s * sfreq))
+    return data[:, buf_rs:-buf_re]
+
+
+def _zscore_against_surrogates(value: np.ndarray, surr_struct: np.ndarray) -> np.ndarray:
+    """Z-score ``value`` against surrogate distribution along the last axis."""
+    surr_mean = np.nanmean(surr_struct, axis=-1)
+    surr_std = np.nanstd(surr_struct, axis=-1)
+    surr_std[surr_std == 0] = 1  # avoid div-by-zero NaNs/infs
+    return (value - surr_mean) / surr_std
+
+
+# Helper functions
 
 def find_nearest_value(array: np.ndarray, value: float) -> Tuple[float, int]:
     """Find nearest value and index in array.
-    
+
     Parameters
     ----------
     array : np.ndarray
         Array of values.
     value : float
         Value of interest.
-    
+
     Returns
     -------
     tuple
@@ -73,32 +123,21 @@ def find_nearest_value(array: np.ndarray, value: float) -> Tuple[float, int]:
     idx = (np.abs(array - value)).argmin()
     return array[idx], idx
 
-def getTimeFromFTmat(fname: str, var_name: str = 'data') -> np.ndarray:
-    """Archived FieldTrip timing helper — prefer MNE ``Epochs.times``."""
-    from ._scratch_utils import getTimeFromFTmat as _archived
 
-    return _archived(fname, var_name=var_name)
-
-
-def get_project_root() -> Path:
-    """Archived helper (returned package path, not repo root)."""
-    from ._scratch_utils import get_project_root as _archived
-
-    return _archived()
 
 def make_surrogate_data(
-    data: Union[mne.Epochs, EpochsTFR], 
-    method: str = 'swap_epochs', 
-    n_shuffles: int = 1000, 
-    rng_seed: int = 42, 
+    data: Union[mne.Epochs, EpochsTFR],
+    method: str = 'swap_epochs',
+    n_shuffles: int = 1000,
+    rng_seed: int = 42,
     return_generator: bool = True
 ) -> Union[List[Union[mne.Epochs, EpochsTFR]], Generator[Union[mne.Epochs, EpochsTFR], None, None]]:
     """Create surrogate data for connectivity null hypothesis.
-    
+
     Parameters
     ----------
     data : mne.Epochs or mne.time_frequency.EpochsTFR
-        MNE Epochs object (3D: n_epochs, n_channels, n_times) or 
+        MNE Epochs object (3D: n_epochs, n_channels, n_times) or
         EpochsTFR object (4D: n_epochs, n_channels, n_freqs, n_times).
     method : str, optional
         Shuffling method. Default is 'swap_epochs'.
@@ -109,7 +148,7 @@ def make_surrogate_data(
     return_generator : bool, optional
         Whether to return a generator (default True) to avoid materializing all
         surrogates in RAM at once. Set False only when you need a full list.
-    
+
     Returns
     -------
     list or generator
@@ -121,7 +160,7 @@ def make_surrogate_data(
         surrogate = _shuffle_epochs(data, n_shuffles, rng_seed)
     else:
         raise ValueError(f"Unknown method: {method}")
-    
+
     if not return_generator:
         surrogate = [shuffle for shuffle in surrogate]
     return surrogate
@@ -140,14 +179,14 @@ def _swap_time_blocks_batch(data: np.ndarray, cutpoints: np.ndarray) -> np.ndarr
 
 
 def _shuffle_epochs(
-    data: Union[mne.Epochs, EpochsTFR], 
-    n_shuffles: int, 
+    data: Union[mne.Epochs, EpochsTFR],
+    n_shuffles: int,
     rng_seed: int
 ) -> Generator[Union[mne.Epochs, EpochsTFR], None, None]:
     """Shuffle epochs in data.
-    
+
     For TFR data, the same epoch permutation is applied across all frequencies.
-    
+
     Parameters
     ----------
     data : mne.Epochs or mne.time_frequency.EpochsTFR
@@ -156,7 +195,7 @@ def _shuffle_epochs(
         Number of shuffles.
     rng_seed : int
         Random seed.
-    
+
     Yields
     ------
     mne.Epochs or mne.time_frequency.EpochsTFR
@@ -170,15 +209,15 @@ def _shuffle_epochs(
         data_arr = data.get_data(copy=True)
     n_epochs = data_arr.shape[0]
     n_channels = data_arr.shape[1]
-    
+
     # Create info that matches data dimensions (handle potential mismatch)
     if is_tfr and len(data.info['ch_names']) != n_channels:
         info = mne.pick_info(data.info, sel=range(n_channels), copy=True)
     else:
         info = data.info
-    
+
     rng = np.random.default_rng(rng_seed)
-    
+
     for _ in range(n_shuffles):
         perm_idx = rng.random((n_channels, n_epochs)).argsort(axis=1)
 
@@ -196,20 +235,20 @@ def _shuffle_epochs(
                 0,
                 1,
             )
-        
+
         if is_tfr:
             # Use explicit keyword arguments for EpochsTFRArray
             new_tfr = EpochsTFRArray(
-                data=surr_arr, 
-                info=info, 
-                times=data.times, 
+                data=surr_arr,
+                info=info,
+                times=data.times,
                 freqs=data.freqs,
             )
             yield new_tfr
         else:
             new_epochs = mne.EpochsArray(
                 surr_arr, info=info, verbose=False,
-                events=data.events, 
+                events=data.events,
                 event_id=data.event_id
             )
             new_epochs.set_annotations(data.annotations)
@@ -217,14 +256,14 @@ def _shuffle_epochs(
 
 
 def _shuffle_within_epochs(
-    data: Union[mne.Epochs, EpochsTFR], 
-    n_shuffles: int, 
+    data: Union[mne.Epochs, EpochsTFR],
+    n_shuffles: int,
     rng_seed: int
 ) -> Generator[Union[mne.Epochs, EpochsTFR], None, None]:
     """Shuffle within epochs by swapping time blocks.
-    
+
     For TFR data, the same time-block swap is applied across all frequencies.
-    
+
     Parameters
     ----------
     data : mne.Epochs or mne.time_frequency.EpochsTFR
@@ -233,7 +272,7 @@ def _shuffle_within_epochs(
         Number of shuffles.
     rng_seed : int
         Random seed.
-    
+
     Yields
     ------
     mne.Epochs or mne.time_frequency.EpochsTFR
@@ -248,15 +287,15 @@ def _shuffle_within_epochs(
     n_epochs = data_arr.shape[0]
     n_channels = data_arr.shape[1]
     n_times = data_arr.shape[-1]  # Time is always last dimension
-    
+
     # Create info that matches data dimensions (handle potential mismatch)
     if is_tfr and len(data.info['ch_names']) != n_channels:
         info = mne.pick_info(data.info, sel=range(n_channels), copy=True)
     else:
         info = data.info
-    
+
     rng = np.random.default_rng(rng_seed)
-    
+
     for _ in range(n_shuffles):
         # One cutpoint per epoch/channel (same across frequencies)
         cutpoints = rng.integers(1, n_times, (n_epochs, n_channels))
@@ -264,31 +303,25 @@ def _shuffle_within_epochs(
             surr_arr = _swap_time_blocks_batch(data_arr, cutpoints[:, :, None])
         else:
             surr_arr = _swap_time_blocks_batch(data_arr, cutpoints)
-        
+
         if is_tfr:
             # Use explicit keyword arguments for EpochsTFRArray
             new_tfr = EpochsTFRArray(
-                data=surr_arr, 
-                info=info, 
-                times=data.times, 
+                data=surr_arr,
+                info=info,
+                times=data.times,
                 freqs=data.freqs,
             )
             yield new_tfr
         else:
             new_epochs = mne.EpochsArray(
                 surr_arr, info=info, verbose=False,
-                events=data.events, 
+                events=data.events,
                 event_id=data.event_id
             )
             new_epochs.set_annotations(data.annotations)
             yield new_epochs
 
-
-def _swap_time_blocks(data: np.ndarray, cut_at: int) -> np.ndarray:
-    """Archived single-cut swap — prefer ``_swap_time_blocks_batch``."""
-    from ._scratch_utils import _swap_time_blocks as _archived
-
-    return _archived(data, cut_at)
 
 
 def make_surrogate_arrays(
@@ -299,10 +332,10 @@ def make_surrogate_arrays(
     return_generator: bool = True
 ) -> Union[Generator[np.ndarray, None, None], List[np.ndarray]]:
     """Create lightweight surrogate data from 2D numpy arrays.
-    
+
     This is a fast alternative to make_surrogate_data for when you only need
     surrogate arrays (e.g., for a single frequency slice from TFR data).
-    
+
     Parameters
     ----------
     data : np.ndarray
@@ -316,43 +349,43 @@ def make_surrogate_arrays(
         Random seed. Default is 42.
     return_generator : bool, optional
         Whether to return generator (memory efficient) or list. Default is True.
-    
+
     Returns
     -------
     generator or list of np.ndarray
         Surrogate arrays with same shape as input.
-    
+
     Examples
     --------
     >>> # For TFR connectivity at a specific frequency:
     >>> x = tfr_data._data[:, ch1_idx, freq_idx, :]  # (n_trials, n_times)
     >>> y = tfr_data._data[:, ch2_idx, freq_idx, :]
-    >>> 
+    >>>
     >>> surr_te = []
     >>> for x_surr in make_surrogate_arrays(x, method='swap_time_blocks', n_shuffles=100):
     ...     surr_te.append(gcte_cc(x_surr, y))
     """
     if data.ndim != 2:
         raise ValueError(f"Expected 2D array, got {data.ndim}D")
-    
+
     rng = np.random.default_rng(rng_seed)
-    
+
     def _generate():
         n_trials, n_times = data.shape
-        
+
         for _ in range(n_shuffles):
             if method == 'swap_epochs':
                 # Shuffle trial order
                 perm_idx = rng.permutation(n_trials)
                 yield data[perm_idx, :]
-                
+
             elif method == 'swap_time_blocks':
                 # Swap time blocks at random cutpoint for each trial
                 cutpoints = rng.integers(1, n_times, n_trials)
                 yield _swap_time_blocks_batch(data, cutpoints)
             else:
                 raise ValueError(f"Unknown method: {method}")
-    
+
     gen = _generate()
     if return_generator:
         return gen
@@ -369,13 +402,13 @@ def _compute_surrogate_te_single(
     rng_seed: int
 ) -> float:
     """Compute TE for a single surrogate.
-    
+
     Module-level function for joblib parallelization over surrogates.
     """
     # Generate single surrogate
     rng = np.random.default_rng(rng_seed + surr_idx)
     n_trials, n_times = x_data.shape
-    
+
     if surr_method == 'swap_epochs':
         perm_idx = rng.permutation(n_trials)
         x_surr = x_data[perm_idx, :]
@@ -384,7 +417,7 @@ def _compute_surrogate_te_single(
         x_surr = _swap_time_blocks_batch(x_data, cutpoints)
     else:
         raise ValueError(f"Unknown method: {surr_method}")
-    
+
     x_surr_flat = x_surr.flatten()
     return gcte_cc(x_surr_flat, y_flat, k=te_k)
 
@@ -404,29 +437,29 @@ def _compute_te_for_pair(
     n_jobs: int = -1
 ) -> np.ndarray:
     """Compute TE for a single source-target pair across frequencies.
-    
+
     Parallelizes over surrogates when parallelize=True.
     """
     n_freqs_compute = len(freq_indices)
     te_values = np.zeros(n_freqs_compute)
     te_surr = np.zeros((n_freqs_compute, n_surr)) if n_surr > 0 else None
-    
+
     for fi, freq_idx in enumerate(freq_indices):
         # Extract 2D arrays for this frequency, cropped by buffer
         x = data[:, src_idx, freq_idx, t_start:t_end]
         y = data[:, tgt_idx, freq_idx, t_start:t_end]
-        
+
         # Flatten for TE computation (concatenate across trials)
         x_flat = x.flatten()
         y_flat = y.flatten()
-        
+
         # Compute actual TE
         te_values[fi] = gcte_cc(x_flat, y_flat, k=te_k)
-        
+
         # Compute surrogate TEs
         if n_surr > 0:
             rng_seed = 42 + pair_idx * 1000 + fi  # Unique seed per pair/freq combo
-            
+
             if parallelize:
                 # Parallelize over surrogates
                 surr_results = Parallel(n_jobs=n_jobs)(
@@ -442,7 +475,7 @@ def _compute_te_for_pair(
                 )):
                     x_surr_flat = x_surr.flatten()
                     te_surr[fi, si] = gcte_cc(x_surr_flat, y_flat, k=te_k)
-    
+
     # Z-score
     if n_surr > 0:
         te_mean = np.nanmean(te_surr, axis=1)
@@ -469,10 +502,10 @@ def compute_te(
     freqs: Optional[np.ndarray] = None
 ) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
     """Compute z-scored transfer entropy from TFR data.
-    
+
     Computes Gaussian-copula transfer entropy (TE) from source to target channels
     at each frequency, z-scored against surrogate distribution.
-    
+
     Parameters
     ----------
     tfr_data : mne.time_frequency.EpochsTFR or np.ndarray
@@ -504,32 +537,32 @@ def compute_te(
     return_freqs : bool, optional
         Whether to return frequency array along with TE values. Default is False.
     net : bool, optional
-        Whether to compute net (directional) transfer entropy as 
+        Whether to compute net (directional) transfer entropy as
         TE(source→target) - TE(target→source). Default is False.
     sfreq : float, optional
         Sampling frequency in Hz. Required if tfr_data is a numpy array.
     freqs : np.ndarray, optional
         Array of frequencies in Hz corresponding to the frequency dimension.
         Required if tfr_data is a numpy array.
-    
+
     Returns
     -------
     te_zscored : np.ndarray
         Z-scored transfer entropy. Shape depends on inputs:
-        - If band is None: (n_pairs, n_freqs) 
+        - If band is None: (n_pairs, n_freqs)
         - If band is provided: (n_pairs,) averaged across frequencies in band
         If net=True, returns the difference TE(A→B) - TE(B→A).
     freqs : np.ndarray, optional
         Frequency array (only if return_freqs=True and band is None).
-    
+
     Examples
     --------
     >>> # Compute TE for all frequencies (EpochsTFR input)
     >>> te_z = compute_te(tfr_data, indices=(np.array([0]), np.array([1])))
-    >>> 
+    >>>
     >>> # Compute TE averaged within theta band
     >>> te_z = compute_te(tfr_data, indices=(np.array([0]), np.array([1])), band=(4, 8))
-    >>> 
+    >>>
     >>> # Multiple pairs with parallelization
     >>> sources = np.array([0, 0, 1])
     >>> targets = np.array([1, 2, 2])
@@ -540,7 +573,7 @@ def compute_te(
     >>>
     >>> # Using a 4D numpy array instead of EpochsTFR
     >>> data_array = tfr_data.get_data()  # shape: (n_epochs, n_channels, n_freqs, n_times)
-    >>> te_z = compute_te(data_array, indices=(sources, targets), 
+    >>> te_z = compute_te(data_array, indices=(sources, targets),
     ...                   sfreq=500, freqs=np.arange(4, 50))
     """
     # Handle input type: EpochsTFR or numpy array
@@ -559,26 +592,26 @@ def compute_te(
         data = tfr_data.get_data()  # (n_epochs, n_channels, n_freqs, n_times)
         sfreq = tfr_data.info['sfreq']
         freqs = tfr_data.freqs
-    
+
     n_epochs, n_channels, n_freqs, n_times = data.shape
-    
+
     # Parse indices
     source_indices = np.atleast_1d(indices[0])
     target_indices = np.atleast_1d(indices[1])
     n_pairs = len(source_indices)
-    
+
     if len(target_indices) != n_pairs:
         raise ValueError("source_indices and target_indices must have same length")
-    
+
     # Determine frequency mask
     if band is not None:
         freq_mask = (freqs >= band[0]) & (freqs <= band[1])
         freq_indices = np.where(freq_mask)[0]
     else:
         freq_indices = np.arange(n_freqs)
-    
+
     n_freqs_compute = len(freq_indices)
-    
+
     # Compute buffer in samples
     if isinstance(buf_ms, (int, float)):
         buf_start = int((buf_ms / 1000) * sfreq)
@@ -586,11 +619,11 @@ def compute_te(
     else:
         buf_start = int((buf_ms[0] / 1000) * sfreq)
         buf_end = int((buf_ms[1] / 1000) * sfreq)
-    
+
     # Time indices after buffer cropping
     t_start = buf_start
     t_end = n_times - buf_end if buf_end > 0 else n_times
-    
+
     # Validate buffer doesn't exceed data
     n_times_cropped = t_end - t_start
     if n_times_cropped <= te_k:
@@ -600,7 +633,7 @@ def compute_te(
             f"Total time points: {n_times}, sfreq: {sfreq}Hz. "
             f"Try reducing buf_ms or using a shorter te_k."
         )
-    
+
     # Compute for all pairs (forward direction: source → target)
     # Parallelization happens over surrogates within _compute_te_for_pair
     te_forward = np.zeros((n_pairs, n_freqs_compute))
@@ -610,7 +643,7 @@ def compute_te(
             t_start, t_end, te_k, n_surr, surr_method, pi,
             parallelize=parallelize, n_jobs=n_jobs
         )
-    
+
     # Compute reverse direction if net=True (target → source)
     if net:
         te_reverse = np.zeros((n_pairs, n_freqs_compute))
@@ -624,7 +657,7 @@ def compute_te(
         te_all = te_forward - te_reverse
     else:
         te_all = te_forward
-    
+
     # Average across frequencies if band is specified
     if band is not None:
         te_result = np.nanmean(te_all, axis=1)  # (n_pairs,)
@@ -659,37 +692,42 @@ def make_seed_target_df(elec_df: pd.DataFrame, epochs: mne.Epochs, source_roi: s
     pd.DataFrame
         Seed-target DataFrame.
     """
-    
+
     seed_target_df = pd.DataFrame(columns=['seed', 'target'], index=['l', 'r'])
 
     for hemi in ['l', 'r']:
-        source_ix = elec_df[(elec_df.hemisphere.str.lower()==hemi) & (elec_df.salman_region==source_roi)].label.values
-        target_ix = elec_df[(elec_df.hemisphere.str.lower()==hemi) & (elec_df.salman_region==target_roi)].label.values
-        
-        seed_target_df['seed'][hemi] = []
-        seed_target_df['target'][hemi] = []
-        
+        # `.values` on a pandas >=2 "string" dtype column returns a
+        # `StringArray`, which `mne.pick_channels` rejects outright (it only
+        # accepts list/tuple/ndarray). Coerce to a plain object ndarray so
+        # this works regardless of the inferred dtype of `label`.
+        source_ix = np.asarray(
+            elec_df[(elec_df.hemisphere.str.lower()==hemi) & (elec_df.salman_region==source_roi)].label.tolist(),
+            dtype=object,
+        )
+        target_ix = np.asarray(
+            elec_df[(elec_df.hemisphere.str.lower()==hemi) & (elec_df.salman_region==target_roi)].label.tolist(),
+            dtype=object,
+        )
+
+        seed_target_df.loc[hemi, 'seed'] = []
+        seed_target_df.loc[hemi, 'target'] = []
+
         if (len(source_ix) > 0) & (len(target_ix) > 0):
-            source_channels = mne.pick_channels(epochs.ch_names, source_ix)
-            target_channels = mne.pick_channels(epochs.ch_names, target_ix)
-            if isinstance(source_channels, list):
-                seed_target_df['seed'][hemi].extend(source_channels)
-            else:
-                seed_target_df['seed'][hemi].append(source_channels)
-            
-            if isinstance(target_channels, list):
-                seed_target_df['target'][hemi].extend(target_channels)
-            else:
-                seed_target_df['target'][hemi].append(target_channels)
+            # mne.pick_channels may return a list or an ndarray depending on
+            # version; normalize to a list before extending.
+            source_channels = list(mne.pick_channels(epochs.ch_names, source_ix))
+            target_channels = list(mne.pick_channels(epochs.ch_names, target_ix))
+            seed_target_df.loc[hemi, 'seed'].extend(source_channels)
+            seed_target_df.loc[hemi, 'target'].extend(target_channels)
 
     seed_target_df = seed_target_df[
                 (seed_target_df['seed'].map(lambda d: len(d) > 0)) & (seed_target_df['target'].map(lambda d: len(d) > 0))]
 
-    
+
     return seed_target_df
 
 
-### 2/18/25: Add in gaussian-copula mutual information connectivity measures from Ince et al. 2017 
+### 2/18/25: Add in gaussian-copula mutual information connectivity measures from Ince et al. 2017
 ### Source: https://github.com/robince/gcmi/blob/master/python/gcmi.py
 """
 Gaussian copula mutual information estimation
@@ -697,12 +735,12 @@ Gaussian copula mutual information estimation
 
 def ctransform(x: np.ndarray) -> np.ndarray:
     """Copula transformation (empirical CDF).
-    
+
     Parameters
     ----------
     x : np.ndarray
         Input data.
-    
+
     Returns
     -------
     np.ndarray
@@ -713,16 +751,16 @@ def ctransform(x: np.ndarray) -> np.ndarray:
     xr = np.argsort(xi)
     cx = (xr+1).astype(float) / (xr.shape[-1]+1)
     return cx
- 
+
 
 def copnorm(x: np.ndarray) -> np.ndarray:
     """Copula normalization.
-    
+
     Parameters
     ----------
     x : np.ndarray
         Input data.
-    
+
     Returns
     -------
     np.ndarray
@@ -733,49 +771,9 @@ def copnorm(x: np.ndarray) -> np.ndarray:
     return cx
 
 
-def ent_g(x: np.ndarray, biascorrect: bool = True) -> float:
-    """Compute entropy of Gaussian variable.
-    
-    Parameters
-    ----------
-    x : np.ndarray
-        Input data.
-    biascorrect : bool, optional
-        Whether to apply bias correction. Default is True.
-    
-    Returns
-    -------
-    float
-        Entropy in bits.
-    """
-    x = np.atleast_2d(x)
-    if x.ndim > 2:
-        raise ValueError("x must be at most 2d")
-    Ntrl = x.shape[1]
-    Nvarx = x.shape[0]
-
-    # demean data
-    x = x - x.mean(axis=1)[:,np.newaxis]
-    # covariance
-    C = np.dot(x,x.T) / float(Ntrl - 1)
-    chC = np.linalg.cholesky(C)
-
-    # entropy in nats
-    HX = np.sum(np.log(np.diagonal(chC))) + 0.5*Nvarx*(np.log(2*np.pi)+1.0)
-
-    ln2 = np.log(2)
-    if biascorrect:
-        psiterms = sp.special.psi((Ntrl - np.arange(1,Nvarx+1).astype(float))/2.0) / 2.0
-        dterm = (ln2 - np.log(Ntrl-1.0)) / 2.0
-        HX = HX - Nvarx*dterm - psiterms.sum()
-
-    # convert to bits
-    return HX / ln2
-
-
 def mi_gg(x: np.ndarray, y: np.ndarray, biascorrect: bool = True, demeaned: bool = False) -> float:
     """Compute mutual information between Gaussian variables.
-    
+
     Parameters
     ----------
     x : np.ndarray
@@ -786,13 +784,13 @@ def mi_gg(x: np.ndarray, y: np.ndarray, biascorrect: bool = True, demeaned: bool
         Whether to apply bias correction. Default is True.
     demeaned : bool, optional
         Whether data is already demeaned. Default is False.
-    
+
     Returns
     -------
     float
         Mutual information in bits.
     """
-    
+
     x = np.atleast_2d(x)
     y = np.atleast_2d(y)
     if x.ndim > 2 or y.ndim > 2:
@@ -833,127 +831,20 @@ def mi_gg(x: np.ndarray, y: np.ndarray, biascorrect: bool = True, demeaned: bool
         HXY = HXY - Nvarxy*dterm - psiterms[:Nvarxy].sum()
 
     # MI in bits
-    I = (HX + HY - HXY) / ln2
-    return I
+    mi = (HX + HY - HXY) / ln2
+    return mi
 
-
-def te_gg(x: np.ndarray, y: np.ndarray, k: int = 1, biascorrect: bool = True) -> float:
-    """Compute transfer entropy from X to Y assuming Gaussian variables.
-    
-    Transfer entropy TE(X→Y) measures directed information flow from X to Y.
-    It quantifies how much the past of X reduces uncertainty about Y's future,
-    beyond what Y's own past provides.
-    
-    TE(X→Y) = H(Y_future | Y_past) - H(Y_future | Y_past, X_past)
-    
-    Parameters
-    ----------
-    x : np.ndarray
-        Source time series (1D array).
-    y : np.ndarray
-        Target time series (1D array).
-    k : int, optional
-        Number of time lags (history length). Default is 1.
-    biascorrect : bool, optional
-        Whether to apply bias correction. Default is True.
-    
-    Returns
-    -------
-    float
-        Transfer entropy in bits.
-    """
-    x = np.atleast_1d(x).flatten()
-    y = np.atleast_1d(y).flatten()
-    
-    if len(x) != len(y):
-        raise ValueError("x and y must have the same length")
-    
-    n = len(x)
-    if n <= k:
-        raise ValueError("Time series length must be greater than lag k")
-    
-    Ntrl = n - k  # number of valid time points
-    
-    # Create lagged embeddings
-    # Y_future: y[k:] (1 x Ntrl)
-    y_future = y[k:].reshape(1, -1)
-    
-    # Y_past: lagged versions y[k-1], y[k-2], ... (k x Ntrl)
-    y_past = np.vstack([y[k-i-1:n-i-1] for i in range(k)])
-    
-    # X_past: lagged versions x[k-1], x[k-2], ... (k x Ntrl)
-    x_past = np.vstack([x[k-i-1:n-i-1] for i in range(k)])
-    
-    # Demean all variables
-    y_future = y_future - y_future.mean(axis=1, keepdims=True)
-    y_past = y_past - y_past.mean(axis=1, keepdims=True)
-    x_past = x_past - x_past.mean(axis=1, keepdims=True)
-    
-    # Stack variables for joint distributions
-    y_f_y_p = np.vstack([y_future, y_past])           # (k+1) x Ntrl
-    y_p_x_p = np.vstack([y_past, x_past])             # (2k) x Ntrl
-    y_f_y_p_x_p = np.vstack([y_future, y_past, x_past])  # (2k+1) x Ntrl
-    
-    # Compute covariance matrices
-    C_y_p = np.dot(y_past, y_past.T) / float(Ntrl - 1)
-    C_y_f_y_p = np.dot(y_f_y_p, y_f_y_p.T) / float(Ntrl - 1)
-    C_y_p_x_p = np.dot(y_p_x_p, y_p_x_p.T) / float(Ntrl - 1)
-    C_y_f_y_p_x_p = np.dot(y_f_y_p_x_p, y_f_y_p_x_p.T) / float(Ntrl - 1)
-
-    eps = 1e-10
-    C_y_p = C_y_p + eps * np.eye(C_y_p.shape[0])
-    C_y_f_y_p = C_y_f_y_p + eps * np.eye(C_y_f_y_p.shape[0])
-    C_y_p_x_p = C_y_p_x_p + eps * np.eye(C_y_p_x_p.shape[0])
-    C_y_f_y_p_x_p = C_y_f_y_p_x_p + eps * np.eye(C_y_f_y_p_x_p.shape[0])
-    
-    # Compute entropies via Cholesky decomposition: H = sum(log(diag(chol(C))))
-    chC_y_p = np.linalg.cholesky(C_y_p)
-    chC_y_f_y_p = np.linalg.cholesky(C_y_f_y_p)
-    chC_y_p_x_p = np.linalg.cholesky(C_y_p_x_p)
-    chC_y_f_y_p_x_p = np.linalg.cholesky(C_y_f_y_p_x_p)
-    
-    H_y_p = np.sum(np.log(np.diagonal(chC_y_p)))
-    H_y_f_y_p = np.sum(np.log(np.diagonal(chC_y_f_y_p)))
-    H_y_p_x_p = np.sum(np.log(np.diagonal(chC_y_p_x_p)))
-    H_y_f_y_p_x_p = np.sum(np.log(np.diagonal(chC_y_f_y_p_x_p)))
-    
-    ln2 = np.log(2)
-    
-    if biascorrect:
-        # Dimensions of each variable set
-        N_y_p = k
-        N_y_f_y_p = k + 1
-        N_y_p_x_p = 2 * k
-        N_y_f_y_p_x_p = 2 * k + 1
-        
-        max_dim = N_y_f_y_p_x_p
-        psiterms = sp.special.psi((Ntrl - np.arange(1, max_dim + 1)).astype(float) / 2.0) / 2.0
-        dterm = (ln2 - np.log(Ntrl - 1.0)) / 2.0
-        
-        H_y_p = H_y_p - N_y_p * dterm - psiterms[:N_y_p].sum()
-        H_y_f_y_p = H_y_f_y_p - N_y_f_y_p * dterm - psiterms[:N_y_f_y_p].sum()
-        H_y_p_x_p = H_y_p_x_p - N_y_p_x_p * dterm - psiterms[:N_y_p_x_p].sum()
-        H_y_f_y_p_x_p = H_y_f_y_p_x_p - N_y_f_y_p_x_p * dterm - psiterms[:N_y_f_y_p_x_p].sum()
-    
-    # Conditional entropies: H(A|B) = H(A,B) - H(B)
-    H_y_f_given_y_p = H_y_f_y_p - H_y_p
-    H_y_f_given_y_p_x_p = H_y_f_y_p_x_p - H_y_p_x_p
-    
-    # Transfer entropy in bits
-    TE = (H_y_f_given_y_p - H_y_f_given_y_p_x_p) / ln2
-    
-    return TE
 
 def gcmi_cc(x: np.ndarray, y: np.ndarray) -> float:
     """Compute Gaussian-copula mutual information.
-    
+
     Parameters
     ----------
     x : np.ndarray
         First variable.
     y : np.ndarray
         Second variable.
-    
+
     Returns
     -------
     float
@@ -985,16 +876,16 @@ def gcmi_cc(x: np.ndarray, y: np.ndarray) -> float:
     cx = copnorm(x)
     cy = copnorm(y)
     # parametric Gaussian MI
-    I = mi_gg(cx,cy,True,True)
-    return I
+    mi = mi_gg(cx,cy,True,True)
+    return mi
 
 
 def gcte_cc(x: np.ndarray, y: np.ndarray, k: int = 1) -> float:
     """Compute Gaussian-copula transfer entropy from X to Y.
-    
+
     Transfer entropy TE(X→Y) measures directed information flow from X to Y.
     Uses copula normalization for robustness to non-Gaussian marginals.
-    
+
     Parameters
     ----------
     x : np.ndarray
@@ -1003,7 +894,7 @@ def gcte_cc(x: np.ndarray, y: np.ndarray, k: int = 1) -> float:
         Target time series (1D array).
     k : int, optional
         Number of time lags (history length). Default is 1.
-    
+
     Returns
     -------
     float
@@ -1011,770 +902,93 @@ def gcte_cc(x: np.ndarray, y: np.ndarray, k: int = 1) -> float:
     """
     x = np.atleast_1d(x).flatten()
     y = np.atleast_1d(y).flatten()
-    
+
     if len(x) != len(y):
         raise ValueError("x and y must have the same length")
-    
+
     n = len(x)
     if n <= k:
         raise ValueError("Time series length must be greater than lag k")
-    
+
     # Check for repeated values (copula normalization needs unique ranks)
     if (np.unique(x).size / float(n)) < 0.9:
         warnings.warn("Input x has more than 10% repeated values")
     if (np.unique(y).size / float(n)) < 0.9:
         warnings.warn("Input y has more than 10% repeated values")
-    
+
     # Copula normalization of full time series
     cx = copnorm(x.reshape(1, -1)).flatten()
     cy = copnorm(y.reshape(1, -1)).flatten()
-    
+
     Ntrl = n - k
-    
+
     # Create lagged embeddings from copula-normalized data
     y_future = cy[k:].reshape(1, -1)
     y_past = np.vstack([cy[k-i-1:n-i-1] for i in range(k)])
     x_past = np.vstack([cx[k-i-1:n-i-1] for i in range(k)])
-    
+
     # Demean (should already be ~zero mean after copnorm, but ensure it)
     y_future = y_future - y_future.mean(axis=1, keepdims=True)
     y_past = y_past - y_past.mean(axis=1, keepdims=True)
     x_past = x_past - x_past.mean(axis=1, keepdims=True)
-    
+
     # Stack for joint distributions
     y_f_y_p = np.vstack([y_future, y_past])
     y_p_x_p = np.vstack([y_past, x_past])
     y_f_y_p_x_p = np.vstack([y_future, y_past, x_past])
-    
+
     # Covariance matrices
     C_y_p = np.dot(y_past, y_past.T) / float(Ntrl - 1)
     C_y_f_y_p = np.dot(y_f_y_p, y_f_y_p.T) / float(Ntrl - 1)
     C_y_p_x_p = np.dot(y_p_x_p, y_p_x_p.T) / float(Ntrl - 1)
     C_y_f_y_p_x_p = np.dot(y_f_y_p_x_p, y_f_y_p_x_p.T) / float(Ntrl - 1)
-    
+
     eps = 1e-10
     C_y_p = C_y_p + eps * np.eye(C_y_p.shape[0])
     C_y_f_y_p = C_y_f_y_p + eps * np.eye(C_y_f_y_p.shape[0])
     C_y_p_x_p = C_y_p_x_p + eps * np.eye(C_y_p_x_p.shape[0])
     C_y_f_y_p_x_p = C_y_f_y_p_x_p + eps * np.eye(C_y_f_y_p_x_p.shape[0])
-    
+
     # Entropies via Cholesky
     chC_y_p = np.linalg.cholesky(C_y_p)
     chC_y_f_y_p = np.linalg.cholesky(C_y_f_y_p)
     chC_y_p_x_p = np.linalg.cholesky(C_y_p_x_p)
     chC_y_f_y_p_x_p = np.linalg.cholesky(C_y_f_y_p_x_p)
-    
+
     H_y_p = np.sum(np.log(np.diagonal(chC_y_p)))
     H_y_f_y_p = np.sum(np.log(np.diagonal(chC_y_f_y_p)))
     H_y_p_x_p = np.sum(np.log(np.diagonal(chC_y_p_x_p)))
     H_y_f_y_p_x_p = np.sum(np.log(np.diagonal(chC_y_f_y_p_x_p)))
-    
+
     ln2 = np.log(2)
-    
+
     # Bias correction
     N_y_p = k
     N_y_f_y_p = k + 1
     N_y_p_x_p = 2 * k
     N_y_f_y_p_x_p = 2 * k + 1
-    
+
     max_dim = N_y_f_y_p_x_p
     psiterms = sp.special.psi((Ntrl - np.arange(1, max_dim + 1)).astype(float) / 2.0) / 2.0
     dterm = (ln2 - np.log(Ntrl - 1.0)) / 2.0
-    
+
     H_y_p = H_y_p - N_y_p * dterm - psiterms[:N_y_p].sum()
     H_y_f_y_p = H_y_f_y_p - N_y_f_y_p * dterm - psiterms[:N_y_f_y_p].sum()
     H_y_p_x_p = H_y_p_x_p - N_y_p_x_p * dterm - psiterms[:N_y_p_x_p].sum()
     H_y_f_y_p_x_p = H_y_f_y_p_x_p - N_y_f_y_p_x_p * dterm - psiterms[:N_y_f_y_p_x_p].sum()
-    
+
     # Conditional entropies and TE
     H_y_f_given_y_p = H_y_f_y_p - H_y_p
     H_y_f_given_y_p_x_p = H_y_f_y_p_x_p - H_y_p_x_p
-    
+
     TE = (H_y_f_given_y_p - H_y_f_given_y_p_x_p) / ln2
-    
+
     return TE
 
-def gcmi_cc_sliding(
-    x: np.ndarray, 
-    y: np.ndarray, 
-    window: int = 100, 
-    step: int = 1,
-    suppress_warnings: bool = True
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Compute Gaussian-copula mutual information in a sliding time window.
-    
-    Parameters
-    ----------
-    x : np.ndarray
-        First variable with shape (n_trials, n_timepoints) or (n_timepoints,).
-        If 1D, will be treated as a single trial.
-    y : np.ndarray
-        Second variable with same shape as x.
-    window : int, optional
-        Window size in samples. Default is 100.
-    step : int, optional
-        Step size (slide) in samples. Default is 1.
-    suppress_warnings : bool, optional
-        If True, suppress repeated value warnings during sliding computation.
-        Default is True.
-    
-    Returns
-    -------
-    mi_values : np.ndarray
-        Array of mutual information values for each window position.
-        Shape is (n_windows,).
-    window_centers : np.ndarray
-        Array of window center indices (in samples).
-    
-    Examples
-    --------
-    >>> # Two time series with 500 samples each, 50 trials
-    >>> x = np.random.randn(50, 500)
-    >>> y = np.random.randn(50, 500)
-    >>> mi_vals, centers = gcmi_cc_sliding(x, y, window=100, step=10)
-    
-    >>> # Single trial (1D arrays)
-    >>> x = np.random.randn(1000)
-    >>> y = np.random.randn(1000)
-    >>> mi_vals, centers = gcmi_cc_sliding(x, y, window=100, step=1)
-    
-    Notes
-    -----
-    For each window position, MI is computed across trials within that window.
-    If input is 1D, MI is computed using samples within the window as observations.
-    
-    The function expects data in (n_trials, n_timepoints) format, where trials
-    are treated as independent observations for the MI computation.
-    """
-    # Handle 1D input
-    x = np.atleast_2d(x)
-    y = np.atleast_2d(y)
-    
-    # If input was 1D (now shape (1, n_timepoints)), keep as is
-    # The window samples become the "trials" for MI computation
-    if x.shape[0] == 1:
-        # For 1D data, we slide the window and use samples as observations
-        # Reshape to (n_timepoints,) for easier handling
-        x_1d = x.squeeze()
-        y_1d = y.squeeze()
-        
-        n_timepoints = len(x_1d)
-        if len(y_1d) != n_timepoints:
-            raise ValueError("x and y must have the same number of time points")
-        
-        # Calculate number of windows
-        n_windows = (n_timepoints - window) // step + 1
-        
-        if n_windows <= 0:
-            raise ValueError(f"Window size ({window}) is larger than data length ({n_timepoints})")
-        
-        mi_values = np.zeros(n_windows)
-        window_centers = np.zeros(n_windows, dtype=int)
-        
-        with warnings.catch_warnings():
-            if suppress_warnings:
-                warnings.filterwarnings('ignore', message='Input .* has more than 10% repeated values')
-            
-            for i in range(n_windows):
-                start = i * step
-                end = start + window
-                center = start + window // 2
-                
-                # Extract window data - shape becomes (1, window)
-                x_win = x_1d[start:end].reshape(1, -1)
-                y_win = y_1d[start:end].reshape(1, -1)
-                
-                mi_values[i] = gcmi_cc(x_win, y_win)
-                window_centers[i] = center
-    else:
-        # Multi-trial data: (n_trials, n_timepoints)
-        n_trials, n_timepoints = x.shape
-        
-        if y.shape != x.shape:
-            raise ValueError("x and y must have the same shape")
-        
-        # Calculate number of windows
-        n_windows = (n_timepoints - window) // step + 1
-        
-        if n_windows <= 0:
-            raise ValueError(f"Window size ({window}) is larger than data length ({n_timepoints})")
-        
-        mi_values = np.zeros(n_windows)
-        window_centers = np.zeros(n_windows, dtype=int)
-        
-        with warnings.catch_warnings():
-            if suppress_warnings:
-                warnings.filterwarnings('ignore', message='Input .* has more than 10% repeated values')
-            
-            for i in range(n_windows):
-                start = i * step
-                end = start + window
-                center = start + window // 2
-                
-                # Extract window data and reshape for gcmi_cc
-                # gcmi_cc expects (n_vars, n_trials) 
-                # We flatten trials x window samples into observations
-                # Shape: (1, n_trials * window)
-                x_win = x[:, start:end].flatten().reshape(1, -1)
-                y_win = y[:, start:end].flatten().reshape(1, -1)
-                
-                mi_values[i] = gcmi_cc(x_win, y_win)
-                window_centers[i] = center
-    
-    return mi_values, window_centers
-
-
-
-#     pwise = []
-#     for ix, _ in enumerate(indices[0]):
-#         mi_values, window_centers = gcmi_cc_sliding(
-#             mne_data._data[:, indices[0][ix], :], 
-#             mne_data._data[:, indices[1][ix], :], 
-#             window, slide,
-#         )
-        
-#         pwise_win = window_centers[buf_mask]
-#         mi_values = mi_values[buf_mask]
-
-#         pwise.append(mi_values)
-
-#     return pwise_win, pwise
-
-def mi_model_gd(x: np.ndarray, y: np.ndarray, Ym: int, biascorrect: bool = True, demeaned: bool = False) -> float:
-    """Compute MI between Gaussian and discrete variable.
-    
-    Parameters
-    ----------
-    x : np.ndarray
-        Gaussian variable.
-    y : np.ndarray
-        Discrete variable.
-    Ym : int
-        Number of discrete values.
-    biascorrect : bool, optional
-        Whether to apply bias correction. Default is True.
-    demeaned : bool, optional
-        Whether data is demeaned. Default is False.
-    
-    Returns
-    -------
-    float
-        Mutual information in bits.
-    """
-
-    x = np.atleast_2d(x)
-    y = np.squeeze(y)
-    if x.ndim > 2:
-        raise ValueError("x must be at most 2d")
-    if y.ndim > 1:
-        raise ValueError("only univariate discrete variables supported")
-    if not np.issubdtype(y.dtype, np.integer):
-        raise ValueError("y should be an integer array")
-    if not isinstance(Ym, int):
-        raise ValueError("Ym should be an integer")
-
-    Ntrl = x.shape[1]
-    Nvarx = x.shape[0]
-
-    if y.size != Ntrl:
-        raise ValueError("number of trials do not match")
-
-    if not demeaned:
-        x = x - x.mean(axis=1)[:,np.newaxis]
-
-    # class-conditional entropies
-    Ntrl_y = np.zeros(Ym)
-    Hcond = np.zeros(Ym)
-    c = 0.5*(np.log(2.0*np.pi)+1)
-    for yi in range(Ym):
-        idx = y==yi
-        xm = x[:,idx]
-        Ntrl_y[yi] = xm.shape[1]
-        xm = xm - xm.mean(axis=1)[:,np.newaxis]
-        Cm = np.dot(xm,xm.T) / float(Ntrl_y[yi]-1)
-        chCm = np.linalg.cholesky(Cm)
-        Hcond[yi] = np.sum(np.log(np.diagonal(chCm))) # + c*Nvarx
-
-    # class weights
-    w = Ntrl_y / float(Ntrl)
-
-    # unconditional entropy from unconditional Gaussian fit
-    Cx = np.dot(x,x.T) / float(Ntrl-1)
-    chC = np.linalg.cholesky(Cx)
-    Hunc = np.sum(np.log(np.diagonal(chC))) # + c*Nvarx
-
-    ln2 = np.log(2)
-    if biascorrect:
-        vars = np.arange(1,Nvarx+1)
-
-        psiterms = sp.special.psi((Ntrl - vars).astype(float)/2.0) / 2.0
-        dterm = (ln2 - np.log(float(Ntrl-1))) / 2.0
-        Hunc = Hunc - Nvarx*dterm - psiterms.sum()
-
-        dterm = (ln2 - np.log((Ntrl_y-1).astype(float))) / 2.0
-        psiterms = np.zeros(Ym)
-        for vi in vars:
-            idx = Ntrl_y-vi
-            psiterms = psiterms + sp.special.psi(idx.astype(float)/2.0)
-        Hcond = Hcond - Nvarx*dterm - (psiterms/2.0)
-
-    # MI in bits
-    I = (Hunc - np.sum(w*Hcond)) / ln2
-    return I
-
-
-def gcmi_model_cd(x: np.ndarray, y: np.ndarray, Ym: int) -> float:
-    """Compute Gaussian-copula MI between continuous and discrete variable.
-    
-    Parameters
-    ----------
-    x : np.ndarray
-        Continuous variable.
-    y : np.ndarray
-        Discrete variable.
-    Ym : int
-        Number of discrete values.
-    
-    Returns
-    -------
-    float
-        Mutual information in bits.
-    """
-
-    x = np.atleast_2d(x)
-    y = np.squeeze(y)
-    if x.ndim > 2:
-        raise ValueError("x must be at most 2d")
-    if y.ndim > 1:
-        raise ValueError("only univariate discrete variables supported")
-    if not np.issubdtype(y.dtype, np.integer):
-        raise ValueError("y should be an integer array")
-    if not isinstance(Ym, int):
-        raise ValueError("Ym should be an integer")
-
-    Ntrl = x.shape[1]
-    Nvarx = x.shape[0]
-
-    if y.size != Ntrl:
-        raise ValueError("number of trials do not match")
-
-    # check for repeated values
-    for xi in range(Nvarx):
-        if (np.unique(x[xi,:]).size / float(Ntrl)) < 0.9:
-            warnings.warn("Input x has more than 10% repeated values")
-            break
-
-    # check values of discrete variable
-    if y.min()!=0 or y.max()!=(Ym-1):
-        raise ValueError("values of discrete variable y are out of bounds")
-
-    # copula normalization
-    cx = copnorm(x)
-    # parametric Gaussian MI
-    I = mi_model_gd(cx,y,Ym,True,True)
-    return I
-
-
-def mi_mixture_gd(x: np.ndarray, y: np.ndarray, Ym: int) -> float:
-    """Compute MI using Gaussian mixture model.
-    
-    Parameters
-    ----------
-    x : np.ndarray
-        Gaussian variable.
-    y : np.ndarray
-        Discrete variable.
-    Ym : int
-        Number of discrete values.
-    
-    Returns
-    -------
-    float
-        Mutual information in bits.
-    """
-
-    x = np.atleast_2d(x)
-    y = np.squeeze(y)
-    if x.ndim > 2:
-        raise ValueError("x must be at most 2d")
-    if y.ndim > 1:
-        raise ValueError("only univariate discrete variables supported")
-    if not np.issubdtype(y.dtype, np.integer):
-        raise ValueError("y should be an integer array")
-    if not isinstance(Ym, int):
-        raise ValueError("Ym should be an integer")
-
-    Ntrl = x.shape[1]
-    Nvarx = x.shape[0]
-
-    if y.size != Ntrl:
-        raise ValueError("number of trials do not match")
-
-    # class-conditional entropies
-    Ntrl_y = np.zeros(Ym)
-    Hcond = np.zeros(Ym)
-    m = np.zeros((Ym,Nvarx))
-    w = np.zeros(Ym)
-    cc = 0.5*(np.log(2.0*np.pi)+1)
-    C = np.zeros((Ym,Nvarx,Nvarx))
-    chC = np.zeros((Ym,Nvarx,Nvarx))
-    for yi in range(Ym):
-        # class conditional data
-        idx = y==yi
-        xm = x[:,idx]
-        # class mean
-        m[yi,:] = xm.mean(axis=1)
-        Ntrl_y[yi] = xm.shape[1]
-
-        xm = xm - m[yi,:][:,np.newaxis]
-        C[yi,:,:] = np.dot(xm,xm.T) / float(Ntrl_y[yi]-1)
-        chC[yi,:,:] = np.linalg.cholesky(C[yi,:,:])
-        Hcond[yi] = np.sum(np.log(np.diagonal(chC[yi,:,:]))) + cc*Nvarx
-
-    # class weights
-    w = Ntrl_y / float(Ntrl)
-
-    # mixture entropy via unscented transform
-    # See:
-    # Huber, Bailey, Durrant-Whyte and Hanebeck
-    # "On entropy approximation for Gaussian mixture random vectors"
-    # http://dx.doi.org/10.1109/MFI.2008.4648062
-
-    # Goldberger, Gordon, Greenspan
-    # "An efficient image similarity measure based on approximations of 
-    # KL-divergence between two Gaussian mixtures"
-    # http://dx.doi.org/10.1109/ICCV.2003.1238387
-    D = Nvarx
-    Ds = np.sqrt(Nvarx)
-    Hmix = 0.0
-    for yi in range(Ym):
-        Ps = Ds * chC[yi,:,:].T
-        thsm = m[yi,:,np.newaxis]
-        # unscented points for this class
-        usc = np.hstack([thsm + Ps, thsm - Ps])
-
-        # class log-likelihoods at unscented points
-        log_lik = np.zeros((Ym,2*Nvarx))
-        for mi in range(Ym):
-            # demean points
-            dx = usc -  m[mi,:,np.newaxis]
-            # gaussian likelihood
-            log_lik[mi,:] = _norm_innerv(dx, chC[mi,:,:]) - Hcond[mi] + 0.5*Nvarx
-
-        # log mixture likelihood for these unscented points
-        # sum over classes, axis=0
-        logmixlik = sp.special.logsumexp(log_lik,axis=0,b=w[:,np.newaxis])
-
-        # add to entropy estimate (sum over unscented points for this class)
-        Hmix = Hmix + w[yi]*logmixlik.sum()
-
-    Hmix = -Hmix / (2*D)
-
-    # no bias correct
-    I = (Hmix - np.sum(w*Hcond)) / np.log(2.0)
-    return I
-
-def _norm_innerv(x: np.ndarray, chC: np.ndarray) -> np.ndarray:
-    """Compute normalized inner products.
-    
-    Parameters
-    ----------
-    x : np.ndarray
-        Input data.
-    chC : np.ndarray
-        Cholesky decomposition.
-    
-    Returns
-    -------
-    np.ndarray
-        Normalized inner products.
-    """
-    m = np.linalg.solve(chC,x)
-    w = -0.5 * (m * m).sum(axis=0)
-    return w
-
-
-def gcmi_mixture_cd(x: np.ndarray, y: np.ndarray, Ym: int) -> float:
-    """Compute Gaussian-copula MI using Gaussian mixture.
-    
-    Parameters
-    ----------
-    x : np.ndarray
-        Continuous variable.
-    y : np.ndarray
-        Discrete variable.
-    Ym : int
-        Number of discrete values.
-    
-    Returns
-    -------
-    float
-        Mutual information in bits.
-    """
-
-    x = np.atleast_2d(x)
-    y = np.squeeze(y)
-    if x.ndim > 2:
-        raise ValueError("x must be at most 2d")
-    if y.ndim > 1:
-        raise ValueError("only univariate discrete variables supported")
-    if not np.issubdtype(y.dtype, np.integer):
-        raise ValueError("y should be an integer array")
-    if not isinstance(Ym, int):
-        raise ValueError("Ym should be an integer")
-
-    Ntrl = x.shape[1]
-    Nvarx = x.shape[0]
-
-    if y.size != Ntrl:
-        raise ValueError("number of trials do not match")
-
-    # check for repeated values
-    for xi in range(Nvarx):
-        if (np.unique(x[xi,:]).size / float(Ntrl)) < 0.9:
-            warnings.warn("Input x has more than 10% repeated values")
-            break
-
-    # check values of discrete variable
-    if y.min()!=0 or y.max()!=(Ym-1):
-        raise ValueError("values of discrete variable y are out of bounds")
-
-    # copula normalise each class
-    # shift and rescale to match loc and scale of raw data
-    # this provides a robust way to fit the gaussian mixture
-    classdat = []
-    ydat = []
-    for yi in range(Ym):
-        # class conditional data
-        idx = y==yi
-        xm = x[:,idx]
-        cxm = copnorm(xm)
-
-        xmmed = np.median(xm,axis=1)[:,np.newaxis]
-        # robust measure of s.d. under Gaussian assumption from median absolute deviation
-        xmmad = np.median(np.abs(xm - xmmed),axis=1)[:,np.newaxis]
-        cxmscaled = cxm * (1.482602218505602*xmmad)
-        # robust measure of loc from median
-        cxmscaled = cxmscaled + xmmed
-        classdat.append(cxmscaled)
-        ydat.append(yi*np.ones(xm.shape[1],dtype=int))
-
-    cx = np.concatenate(classdat,axis=1) 
-    newy = np.concatenate(ydat)
-    I = mi_mixture_gd(cx,newy,Ym)
-    return I
-
-
-def cmi_ggg(x: np.ndarray, y: np.ndarray, z: np.ndarray, biascorrect: bool = True, demeaned: bool = False) -> float:
-    """Compute conditional mutual information.
-    
-    Parameters
-    ----------
-    x : np.ndarray
-        First variable.
-    y : np.ndarray
-        Second variable.
-    z : np.ndarray
-        Conditioning variable.
-    biascorrect : bool, optional
-        Whether to apply bias correction. Default is True.
-    demeaned : bool, optional
-        Whether data is demeaned. Default is False.
-    
-    Returns
-    -------
-    float
-        Conditional mutual information in bits.
-    """
-
-    x = np.atleast_2d(x)
-    y = np.atleast_2d(y)
-    z = np.atleast_2d(z)
-    if x.ndim > 2 or y.ndim > 2 or z.ndim > 2:
-        raise ValueError("x, y and z must be at most 2d")
-    Ntrl = x.shape[1]
-    Nvarx = x.shape[0]
-    Nvary = y.shape[0]
-    Nvarz = z.shape[0]
-    Nvaryz = Nvary + Nvarz
-    Nvarxy = Nvarx + Nvary
-    Nvarxz = Nvarx + Nvarz
-    Nvarxyz = Nvarx + Nvaryz
-
-    if y.shape[1] != Ntrl or z.shape[1] != Ntrl:
-        raise ValueError("number of trials do not match")
-
-    # joint variable
-    xyz = np.vstack((x,y,z))
-    if not demeaned:
-        xyz = xyz - xyz.mean(axis=1)[:,np.newaxis]
-    Cxyz = np.dot(xyz,xyz.T) / float(Ntrl - 1)
-    # submatrices of joint covariance
-    Cz = Cxyz[Nvarxy:,Nvarxy:]
-    Cyz = Cxyz[Nvarx:,Nvarx:]
-    Cxz = np.zeros((Nvarxz,Nvarxz))
-    Cxz[:Nvarx,:Nvarx] = Cxyz[:Nvarx,:Nvarx]
-    Cxz[:Nvarx,Nvarx:] = Cxyz[:Nvarx,Nvarxy:]
-    Cxz[Nvarx:,:Nvarx] = Cxyz[Nvarxy:,:Nvarx]
-    Cxz[Nvarx:,Nvarx:] = Cxyz[Nvarxy:,Nvarxy:]
-
-    chCz = np.linalg.cholesky(Cz)
-    chCxz = np.linalg.cholesky(Cxz)
-    chCyz = np.linalg.cholesky(Cyz)
-    chCxyz = np.linalg.cholesky(Cxyz)
-
-    # entropies in nats
-    # normalizations cancel for cmi
-    HZ = np.sum(np.log(np.diagonal(chCz))) # + 0.5*Nvarz*(np.log(2*np.pi)+1.0)
-    HXZ = np.sum(np.log(np.diagonal(chCxz))) # + 0.5*Nvarxz*(np.log(2*np.pi)+1.0)
-    HYZ = np.sum(np.log(np.diagonal(chCyz))) # + 0.5*Nvaryz*(np.log(2*np.pi)+1.0)
-    HXYZ = np.sum(np.log(np.diagonal(chCxyz))) # + 0.5*Nvarxyz*(np.log(2*np.pi)+1.0)
-
-    ln2 = np.log(2)
-    if biascorrect:
-        psiterms = sp.special.psi((Ntrl - np.arange(1,Nvarxyz+1)).astype(float)/2.0) / 2.0
-        dterm = (ln2 - np.log(Ntrl-1.0)) / 2.0
-        HZ = HZ - Nvarz*dterm - psiterms[:Nvarz].sum()
-        HXZ = HXZ - Nvarxz*dterm - psiterms[:Nvarxz].sum()
-        HYZ = HYZ - Nvaryz*dterm - psiterms[:Nvaryz].sum()
-        HXYZ = HXYZ - Nvarxyz*dterm - psiterms[:Nvarxyz].sum()
-
-    # MI in bits
-    I = (HXZ + HYZ - HXYZ - HZ) / ln2
-    return I
-
-
-def gccmi_ccc(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> float:
-    """Compute Gaussian-copula conditional mutual information.
-    
-    Parameters
-    ----------
-    x : np.ndarray
-        First variable.
-    y : np.ndarray
-        Second variable.
-    z : np.ndarray
-        Conditioning variable.
-    
-    Returns
-    -------
-    float
-        Conditional mutual information in bits.
-    """
-
-    x = np.atleast_2d(x)
-    y = np.atleast_2d(y)
-    z = np.atleast_2d(z)
-    if x.ndim > 2 or y.ndim > 2 or z.ndim > 2:
-        raise ValueError("x, y and z must be at most 2d")
-
-    Ntrl = x.shape[1]
-    Nvarx = x.shape[0]
-    Nvary = y.shape[0]
-    Nvarz = z.shape[0]
-
-    if y.shape[1] != Ntrl or z.shape[1] != Ntrl:
-        raise ValueError("number of trials do not match")
-
-    # check for repeated values
-    for xi in range(Nvarx):
-        if (np.unique(x[xi,:]).size / float(Ntrl)) < 0.9:
-            warnings.warn("Input x has more than 10% repeated values")
-            break
-    for yi in range(Nvary):
-        if (np.unique(y[yi,:]).size / float(Ntrl)) < 0.9:
-            warnings.warn("Input y has more than 10% repeated values")
-            break
-    for zi in range(Nvarz):
-        if (np.unique(z[zi,:]).size / float(Ntrl)) < 0.9:
-            warnings.warn("Input y has more than 10% repeated values")
-            break
-
-    # copula normalization
-    cx = copnorm(x)
-    cy = copnorm(y)
-    cz = copnorm(z)
-    # parametric Gaussian CMI
-    I = cmi_ggg(cx,cy,cz,True,True)
-    return I
-
-
-def gccmi_ccd(x: np.ndarray, y: np.ndarray, z: np.ndarray, Zm: int) -> Tuple[float, float]:
-    """Compute Gaussian-copula CMI conditioned on discrete variable.
-    
-    Parameters
-    ----------
-    x : np.ndarray
-        First continuous variable.
-    y : np.ndarray
-        Second continuous variable.
-    z : np.ndarray
-        Discrete conditioning variable.
-    Zm : int
-        Number of discrete values.
-    
-    Returns
-    -------
-    tuple
-        Tuple containing (CMI, I).
-    """
-
-    x = np.atleast_2d(x)
-    y = np.atleast_2d(y)
-    if x.ndim > 2 or y.ndim > 2:
-        raise ValueError("x and y must be at most 2d")
-    if z.ndim > 1:
-        raise ValueError("only univariate discrete variables supported")
-    if not np.issubdtype(z.dtype, np.integer):
-        raise ValueError("z should be an integer array")
-    if not isinstance(Zm, int):
-        raise ValueError("Zm should be an integer")
-
-    Ntrl = x.shape[1]
-    Nvarx = x.shape[0]
-    Nvary = y.shape[0]
-
-    if y.shape[1] != Ntrl or z.size != Ntrl:
-        raise ValueError("number of trials do not match")
-
-    # check for repeated values
-    for xi in range(Nvarx):
-        if (np.unique(x[xi,:]).size / float(Ntrl)) < 0.9:
-            warnings.warn("Input x has more than 10% repeated values")
-            break
-    for yi in range(Nvary):
-        if (np.unique(y[yi,:]).size / float(Ntrl)) < 0.9:
-            warnings.warn("Input y has more than 10% repeated values")
-            break
-
-    # check values of discrete variable
-    if z.min()!=0 or z.max()!=(Zm-1):
-        raise ValueError("values of discrete variable z are out of bounds")
-
-    # calculate gcmi for each z value
-    Icond = np.zeros(Zm)
-    Pz = np.zeros(Zm)
-    cx = []
-    cy = []
-    for zi in range(Zm):
-        idx = z==zi
-        thsx = copnorm(x[:,idx])
-        thsy = copnorm(y[:,idx])
-        Pz[zi] = idx.sum()
-        cx.append(thsx)
-        cy.append(thsy)
-        Icond[zi] = mi_gg(thsx,thsy,True,True)
-
-    Pz = Pz / float(Ntrl)
-
-    # conditional mutual information
-    CMI = np.sum(Pz*Icond)
-    I = mi_gg(np.hstack(cx),np.hstack(cy),True,False)
-    return (CMI,I)
 
 def phase_gcmi(mne_data: mne.Epochs, seed_to_target: Tuple[np.ndarray, np.ndarray], freqs0: Tuple[float, float], freqs1: Optional[Tuple[float, float]] = None) -> np.ndarray:
     """Compute phase-based Gaussian-copula mutual information.
-    
+
     Parameters
     ----------
     mne_data : mne.Epochs
@@ -1785,7 +999,7 @@ def phase_gcmi(mne_data: mne.Epochs, seed_to_target: Tuple[np.ndarray, np.ndarra
         Frequency range for first signal as (low, high).
     freqs1 : tuple, optional
         Frequency range for second signal as (low, high). Default is None.
-    
+
     Returns
     -------
     np.ndarray
@@ -1793,32 +1007,30 @@ def phase_gcmi(mne_data: mne.Epochs, seed_to_target: Tuple[np.ndarray, np.ndarra
     """
 
     nevents = mne_data._data.shape[0]
-    ntimes = mne_data._data.shape[-1] 
-    nfft = next_fast_len(ntimes)  
+    ntimes = mne_data._data.shape[-1]
+    nfft = next_fast_len(ntimes)
     # npairs = len(seed_to_target[0])
     nsource = len(np.unique(seed_to_target[0]))
     ntarget = len(np.unique(seed_to_target[1]))
 
-    if freqs1 is None: 
+    if freqs1 is None:
         # Assume within-frequency coupling
         freqs1 = freqs0
-    
-    signal0 = mne_data._data[:, np.unique(seed_to_target[0]), :]
-    signal1 = mne_data._data[:, np.unique(seed_to_target[1]), :]
 
-    from .mne_compat import filter_array
+    signal0 = np.asarray(mne_data._data[:, np.unique(seed_to_target[0]), :], dtype=np.float64)
+    signal1 = np.asarray(mne_data._data[:, np.unique(seed_to_target[1]), :], dtype=np.float64)
 
-    signal0_filt = filter_array(
+    signal0_filt = mne.filter.filter_data(
         signal0,
         mne_data.info["sfreq"],
         l_freq=freqs0[0],
         h_freq=freqs0[1],
     )
-    signal1_filt = filter_array(
+    signal1_filt = mne.filter.filter_data(
         signal1,
         mne_data.info["sfreq"],
-        l_freq=freqs0[0],
-        h_freq=freqs0[1],
+        l_freq=freqs1[0],
+        h_freq=freqs1[1],
     )
     gcmi = []
     for ei in range(nevents):
@@ -1828,29 +1040,34 @@ def phase_gcmi(mne_data: mne.Epochs, seed_to_target: Tuple[np.ndarray, np.ndarra
         # signal0_phase = np.angle(signal0_hilbert)
         signal1_hilbert = hilbert(signal1_filt[ei, :, :], N=nfft, axis=-1)[..., :ntimes]
 
-        
+
 
         # compute gcmi for each source to all targets
         gcmi_mat = []
         for source_ix in range(nsource):
-            for target_ix in range(ntarget): 
+            for target_ix in range(ntarget):
                 signal0_hilbert_elec = np.squeeze(signal0_hilbert[source_ix, :])
                 signal1_hilbert_elec = np.squeeze(signal1_hilbert[target_ix, :])
 
-                # convert hilbert to 2d normalize phase representations
-                signal0_phase_norm = signal0_hilbert_elec/np.abs(signal0_hilbert_elec)
-                
-                signal0_2dphase = np.vstack([np.real(signal0_phase_norm), 
+                # convert hilbert to 2d normalize phase representations, guarding
+                # against zero-amplitude samples (e.g. all-zero/flat signal) that
+                # would otherwise divide by zero and produce NaNs.
+                signal0_amp = np.abs(signal0_hilbert_elec)
+                signal0_amp[signal0_amp == 0] = 1
+                signal0_phase_norm = signal0_hilbert_elec / signal0_amp
+
+                signal0_2dphase = np.vstack([np.real(signal0_phase_norm),
                                      np.imag(signal0_phase_norm)])
-                
-                signal1_phase_norm = signal1_hilbert_elec/np.abs(signal1_hilbert_elec)
-                signal1_2dphase = np.vstack([np.real(signal1_phase_norm), 
+
+                signal1_amp = np.abs(signal1_hilbert_elec)
+                signal1_amp[signal1_amp == 0] = 1
+                signal1_phase_norm = signal1_hilbert_elec / signal1_amp
+                signal1_2dphase = np.vstack([np.real(signal1_phase_norm),
                                      np.imag(signal1_phase_norm)])
-                plt.plot(np.imag(signal1_phase_norm))
-                
-                I = gcmi_cc(signal0_2dphase, signal1_2dphase)
-                gcmi_mat.append(I)
-        
+
+                mi = gcmi_cc(signal0_2dphase, signal1_2dphase)
+                gcmi_mat.append(mi)
+
         gcmi.append(gcmi_mat)
 
     pairwise_connectivity = np.stack(gcmi) # size is (nevents, ntarget, nsource)
@@ -1859,7 +1076,7 @@ def phase_gcmi(mne_data: mne.Epochs, seed_to_target: Tuple[np.ndarray, np.ndarra
 
 def amp_amp_coupling(mne_data: mne.Epochs, seed_to_target: Tuple[np.ndarray, np.ndarray], freqs0: Tuple[float, float], freqs1: Optional[Tuple[float, float]] = None) -> np.ndarray:
     """Compute amplitude-amplitude coupling.
-    
+
     Parameters
     ----------
     mne_data : mne.Epochs
@@ -1870,7 +1087,7 @@ def amp_amp_coupling(mne_data: mne.Epochs, seed_to_target: Tuple[np.ndarray, np.
         Frequency range for first signal as (low, high).
     freqs1 : tuple, optional
         Frequency range for second signal as (low, high). Default is None.
-    
+
     Returns
     -------
     np.ndarray
@@ -1878,34 +1095,32 @@ def amp_amp_coupling(mne_data: mne.Epochs, seed_to_target: Tuple[np.ndarray, np.
     """
 
     nevents = mne_data._data.shape[0]
-    ntimes = mne_data._data.shape[-1] 
-    nfft = next_fast_len(ntimes)  
+    ntimes = mne_data._data.shape[-1]
+    nfft = next_fast_len(ntimes)
     # npairs = len(seed_to_target[0])
     nsource = len(np.unique(seed_to_target[0]))
     ntarget = len(np.unique(seed_to_target[1]))
 
-    if freqs1 is None: 
+    if freqs1 is None:
         # Assume within-frequency coupling
         freqs1 = freqs0
-    
-    signal0 = mne_data._data[:, np.unique(seed_to_target[0]), :]
-    signal1 = mne_data._data[:, np.unique(seed_to_target[1]), :]
 
-    from .mne_compat import filter_array
+    signal0 = np.asarray(mne_data._data[:, np.unique(seed_to_target[0]), :], dtype=np.float64)
+    signal1 = np.asarray(mne_data._data[:, np.unique(seed_to_target[1]), :], dtype=np.float64)
 
-    signal0_filt = filter_array(
+    signal0_filt = mne.filter.filter_data(
         signal0,
         mne_data.info["sfreq"],
         l_freq=freqs0[0],
         h_freq=freqs0[1],
     )
-    signal1_filt = filter_array(
+    signal1_filt = mne.filter.filter_data(
         signal1,
         mne_data.info["sfreq"],
-        l_freq=freqs0[0],
-        h_freq=freqs0[1],
+        l_freq=freqs1[0],
+        h_freq=freqs1[1],
     )
-    
+
     corrs = []
 
     for ei in range(nevents):
@@ -1916,11 +1131,18 @@ def amp_amp_coupling(mne_data: mne.Epochs, seed_to_target: Tuple[np.ndarray, np.
 
         # Square and log the analytical amplitude: https://www.nature.com/articles/nn.3101#Sec15
         signal0_amp *= signal0_amp
-        np.log(signal0_amp, out=signal0_amp)
         signal1_amp *= signal1_amp
+        # Guard against exact-zero (or float32-underflowed) squared amplitude
+        # right before the log, since log(0) would otherwise produce -inf
+        # and poison downstream sums. Guarding pre-squaring is not enough:
+        # squaring a tiny-but-nonzero float32 amplitude can itself underflow
+        # to exactly 0.0.
+        signal0_amp[signal0_amp == 0] = np.finfo(signal0_amp.dtype).tiny
+        signal1_amp[signal1_amp == 0] = np.finfo(signal1_amp.dtype).tiny
+        np.log(signal0_amp, out=signal0_amp)
         np.log(signal1_amp, out=signal1_amp)
 
-        # subtract mean 
+        # subtract mean
         signal0_amp_nomean = signal0_amp - np.mean(signal0_amp, axis=-1, keepdims=True)
         signal1_amp_nomean = signal1_amp - np.mean(signal1_amp, axis=-1, keepdims=True)
 
@@ -1933,14 +1155,14 @@ def amp_amp_coupling(mne_data: mne.Epochs, seed_to_target: Tuple[np.ndarray, np.
         # compute correlation for each source to all targets
         corr_mat = []
         for source_ix in range(nsource):
-            for target_ix in range(ntarget): 
+            for target_ix in range(ntarget):
                 signal0_amp_elec = np.squeeze(signal0_amp_nomean[source_ix, :])
                 signal1_amp_elec = np.squeeze(signal1_amp_nomean[target_ix, :])
                 corr = np.sum(signal1_amp_elec * signal0_amp_elec)
                 corr /= signal0_amp_std[source_ix]
                 corr /= signal1_amp_std[target_ix]
                 corr_mat.append(corr)
-                
+
         corrs.append(corr_mat)
 
     pairwise_connectivity = np.stack(corrs) # size is (nevents, ntarget, nsource)
@@ -1949,10 +1171,10 @@ def amp_amp_coupling(mne_data: mne.Epochs, seed_to_target: Tuple[np.ndarray, np.
 
     return pairwise_connectivity
 
-def compute_gc_tr(mne_data: Optional[mne.Epochs] = None, band: Optional[Tuple[float, float]] = None, indices: Optional[Tuple[np.ndarray, np.ndarray]] = None, freqs: Optional[np.ndarray] = None, n_cycles: Optional[Union[float, np.ndarray]] = None, rank: Optional[int] = None, 
+def compute_gc_tr(mne_data: Optional[mne.Epochs] = None, band: Optional[Tuple[float, float]] = None, indices: Optional[Tuple[np.ndarray, np.ndarray]] = None, freqs: Optional[np.ndarray] = None, n_cycles: Optional[Union[float, np.ndarray]] = None, rank: Optional[int] = None,
 gc_n_lags: int = 5, buf_ms: int = 1000, avg_over_dim: str = 'time') -> np.ndarray:
     """Compute Granger causality time-resolved.
-    
+
     Parameters
     ----------
     mne_data : mne.Epochs, optional
@@ -1973,7 +1195,7 @@ gc_n_lags: int = 5, buf_ms: int = 1000, avg_over_dim: str = 'time') -> np.ndarra
         Buffer in milliseconds. Default is 1000.
     avg_over_dim : str, optional
         Dimension to average over. Default is 'time'.
-    
+
     Returns
     -------
     np.ndarray
@@ -1983,7 +1205,7 @@ gc_n_lags: int = 5, buf_ms: int = 1000, avg_over_dim: str = 'time') -> np.ndarra
     _ensure_connectivity_imports()
     indices_ab = (np.array([np.unique(indices[0]).tolist()]), np.array([np.unique(indices[1]).tolist()]))  # A => B
     indices_ba = (np.array([np.unique(indices[1]).tolist()]), np.array([np.unique(indices[0]).tolist()]))  # B => A
-    
+
     if avg_over_dim == 'epochs':
         # compute Granger causality
         gc_ab = spectral_connectivity_epochs(
@@ -1994,7 +1216,7 @@ gc_n_lags: int = 5, buf_ms: int = 1000, avg_over_dim: str = 'time') -> np.ndarra
             fmin=band[0], fmax=band[1],
             rank=rank,
             gc_n_lags=gc_n_lags,
-            verbose='ERROR') 
+            verbose='ERROR')
         # A => B
         gc_ba = spectral_connectivity_epochs(
             mne_data,
@@ -2004,30 +1226,30 @@ gc_n_lags: int = 5, buf_ms: int = 1000, avg_over_dim: str = 'time') -> np.ndarra
             fmin=band[0], fmax=band[1],
             rank=rank,
             gc_n_lags=gc_n_lags,
-            verbose='ERROR')  
+            verbose='ERROR')
         # B => A
-                    
+
         # compute GC on time-reversed signals
         gc_tr_ab = spectral_connectivity_epochs(
             mne_data,
-            sfreq = mne_data.info['sfreq'],        
+            sfreq = mne_data.info['sfreq'],
             method=["gc_tr"],
             indices=indices_ab,
             fmin=band[0], fmax=band[1],
             rank=rank,
             gc_n_lags=gc_n_lags,
-            verbose='ERROR')  
+            verbose='ERROR')
         # TR[A => B]
 
         gc_tr_ba = spectral_connectivity_epochs(
             mne_data,
-            sfreq = mne_data.info['sfreq'],                
+            sfreq = mne_data.info['sfreq'],
             method=["gc_tr"],
             indices=indices_ba,
             fmin=band[0], fmax=band[1],
             rank=rank,
             gc_n_lags=gc_n_lags,
-            verbose='ERROR')  
+            verbose='ERROR')
         # TR[B => A]
     elif avg_over_dim =='time':
         # compute Granger causality
@@ -2039,10 +1261,10 @@ gc_n_lags: int = 5, buf_ms: int = 1000, avg_over_dim: str = 'time') -> np.ndarra
             fmin=band[0], fmax=band[1],
             freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])],
             rank=rank,
-            padding=(buf_ms / 1000), 
+            padding=(buf_ms / 1000),
             n_cycles=n_cycles[(freqs>=band[0]) & (freqs<=band[1])],
             gc_n_lags=gc_n_lags,
-            verbose='ERROR') 
+            verbose='ERROR')
 
         # A => B
         gc_ba = spectral_connectivity_time(
@@ -2053,39 +1275,39 @@ gc_n_lags: int = 5, buf_ms: int = 1000, avg_over_dim: str = 'time') -> np.ndarra
             fmin=band[0], fmax=band[1],
             freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])],
             rank=rank,
-            padding=(buf_ms / 1000), 
+            padding=(buf_ms / 1000),
             n_cycles=n_cycles[(freqs>=band[0]) & (freqs<=band[1])],
             gc_n_lags=gc_n_lags,
-            verbose='ERROR')  
+            verbose='ERROR')
         # B => A
-                    
+
         # compute GC on time-reversed signals
         gc_tr_ab = spectral_connectivity_time(
             mne_data,
-            sfreq = mne_data.info['sfreq'],        
+            sfreq = mne_data.info['sfreq'],
             method=["gc_tr"],
             indices=indices_ab,
             fmin=band[0], fmax=band[1],
             freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])],
             rank=rank,
-            padding=(buf_ms / 1000), 
+            padding=(buf_ms / 1000),
             n_cycles=n_cycles[(freqs>=band[0]) & (freqs<=band[1])],
             gc_n_lags=gc_n_lags,
-            verbose='ERROR')  
+            verbose='ERROR')
         # TR[A => B]
 
         gc_tr_ba = spectral_connectivity_time(
             mne_data,
-            sfreq = mne_data.info['sfreq'],                
+            sfreq = mne_data.info['sfreq'],
             method=["gc_tr"],
             indices=indices_ba,
             fmin=band[0], fmax=band[1],
             freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])],
             rank=rank,
-            padding=(buf_ms / 1000), 
+            padding=(buf_ms / 1000),
             n_cycles=n_cycles[(freqs>=band[0]) & (freqs<=band[1])],
             gc_n_lags=gc_n_lags,
-            verbose='ERROR')  
+            verbose='ERROR')
         # TR[B => A]
 
     net_gc = gc_ab.get_data() - gc_ba.get_data()  # [A => B] - [B => A]
@@ -2101,10 +1323,10 @@ gc_n_lags: int = 5, buf_ms: int = 1000, avg_over_dim: str = 'time') -> np.ndarra
     else:
         return np.squeeze(gc_tr)
 
-def compute_surr_connectivity_epochs(surr_mne: mne.Epochs, indices: Tuple[np.ndarray, np.ndarray], metric: str, band: Tuple[float, float], freqs: np.ndarray, n_cycles: Union[float, np.ndarray], surr_method: str = 'swap_epochs', rng_seed: Optional[int] = None, 
+def compute_surr_connectivity_epochs(surr_mne: mne.Epochs, indices: Tuple[np.ndarray, np.ndarray], metric: str, band: Tuple[float, float], freqs: np.ndarray, n_cycles: Union[float, np.ndarray], surr_method: str = 'swap_epochs', rng_seed: Optional[int] = None,
 gc_n_lags: int = 5, buf_ms: int = 1000) -> np.ndarray:
     """Compute surrogate connectivity over epochs.
-    
+
     Parameters
     ----------
     surr_mne : mne.Epochs
@@ -2127,7 +1349,7 @@ gc_n_lags: int = 5, buf_ms: int = 1000) -> np.ndarray:
         Number of lags. Default is 15.
     buf_ms : int, optional
         Buffer in milliseconds. Default is 1000.
-    
+
     Returns
     -------
     np.ndarray
@@ -2136,28 +1358,6 @@ gc_n_lags: int = 5, buf_ms: int = 1000) -> np.ndarray:
 
     _ensure_connectivity_imports()
     n_pairs = len(indices[0])
-    # data = np.swapaxes(mne_data.get_data(copy=False), 0, 1) # swap so now it's chan, events, times 
-
-    # surr_dat = np.zeros_like(data) # allocate space for the surrogate channels 
-
-    # for ix, ch_dat in enumerate(data): # apply the same swap to every event in a channel, but differ between channels 
-    #     surr_ch = swap_time_blocks(ch_dat, random_state=None)
-    #     surr_dat[ix, :, :] = surr_ch
-
-    # surr_dat = np.swapaxes(surr_dat, 0, 1) # swap back so it's events, chan, times 
-
-
-    # # make a new EpochArray from it
-    # surr_mne = mne.EpochsArray(surr_dat, 
-    #             mne_data.info, 
-    #             tmin=mne_data.tmin, 
-    #             events = mne_data.events, 
-    #             event_id = mne_data.event_id,
-    #             verbose='ERROR')
-
-    # data = mne_data.get_data(copy=True)
-    # surr_mne = make_surrogate_data(mne_data,
-    # method=surr_method, n_shuffles=1, rng_seed=rng_seed, return_generator=False)
 
 
 
@@ -2181,35 +1381,16 @@ gc_n_lags: int = 5, buf_ms: int = 1000) -> np.ndarray:
                                                         cwt_n_cycles=n_cycles,
                                                         verbose='ERROR').get_data()))
     elif metric == 'granger':
-        surr_conn = compute_gc_tr(mne_data=surr_mne, 
+        surr_conn = compute_gc_tr(mne_data=surr_mne,
                     band=band,
-                    indices=indices, 
-                    freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])], 
+                    indices=indices,
+                    freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])],
                     n_cycles=n_cycles[(freqs>=band[0]) & (freqs<=band[1])],
-                    rank=None, 
-                    gc_n_lags=gc_n_lags, 
-                    buf_ms=buf_ms, 
+                    rank=None,
+                    gc_n_lags=gc_n_lags,
+                    buf_ms=buf_ms,
                     avg_over_dim='epochs')
 
-        # # I don't want to compute multivariate GC, so refactor the indices: 
-        # surr_conn = []
-
-        # for ix, _ in enumerate(indices[0]):
-        #     gc_indices = (np.array([[indices[0][ix]]]), np.array([[indices[1][ix]]]))
-        
-        #     surr_gc = compute_gc_tr(mne_data=surr_mne, 
-        #             band=band,
-        #             indices=gc_indices, 
-        #             freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])], 
-        #             n_cycles=n_cycles[(freqs>=band[0]) & (freqs<=band[1])],
-        #             rank=None, 
-        #             gc_n_lags=gc_n_lags, 
-        #             buf_ms=buf_ms, 
-        #             avg_over_dim='epochs')
-            
-        #     surr_conn.append(surr_gc)
-            
-        # surr_conn = np.vstack(surr_conn)
     else:
         surr_conn = np.squeeze(spectral_connectivity_epochs(surr_mne,
                                                         indices=indices,
@@ -2226,22 +1407,15 @@ gc_n_lags: int = 5, buf_ms: int = 1000) -> np.ndarray:
             surr_conn = surr_conn.reshape((surr_conn.shape[0], n_pairs))
 
         # crop the buffer now:
-        if type(buf_ms) == int:
-            buf_rs = int((buf_ms/1000) * surr_mne.info['sfreq'])
-            surr_conn = surr_conn[:, buf_rs:-buf_rs]
-        # account for asymmetry in the buffer: 
-        elif (type(buf_ms) == tuple) | (type(buf_ms) == list):
-            buf_rs = int((buf_ms[0]/1000) * surr_mne.info['sfreq'])
-            buf_re = int((buf_ms[1]/1000) * surr_mne.info['sfreq'])
-            surr_conn = surr_conn[:, buf_rs:-buf_re]
-        
+        surr_conn = _crop_buffer_seconds(surr_conn, buf_ms, sfreq=surr_mne.info['sfreq'])
+
     return surr_conn
 
 
-def compute_surr_connectivity_time(surr_mne: mne.Epochs, indices: Tuple[np.ndarray, np.ndarray], metric: str, band: Tuple[float, float], freqs: np.ndarray, n_cycles: Union[float, np.ndarray], buf_ms: Union[int, Tuple[int, int]], surr_method: str = 'swap_epochs', rng_seed: int = 42, 
+def compute_surr_connectivity_time(surr_mne: mne.Epochs, indices: Tuple[np.ndarray, np.ndarray], metric: str, band: Tuple[float, float], freqs: np.ndarray, n_cycles: Union[float, np.ndarray], buf_ms: Union[int, Tuple[int, int]], surr_method: str = 'swap_epochs', rng_seed: int = 42,
 gc_n_lags: int = 5) -> np.ndarray:
     """Compute surrogate connectivity over time.
-    
+
     Parameters
     ----------
     surr_mne : mne.Epochs
@@ -2264,7 +1438,7 @@ gc_n_lags: int = 5) -> np.ndarray:
         Random seed. Default is 42.
     gc_n_lags : int, optional
         Number of lags. Default is 15.
-    
+
     Returns
     -------
     np.ndarray
@@ -2273,72 +1447,32 @@ gc_n_lags: int = 5) -> np.ndarray:
 
     _ensure_connectivity_imports()
     n_pairs = len(indices[0])
-    # data = np.swapaxes(mne_data.get_data(copy=False), 0, 1) # swap so now it's chan, events, times 
-
-    # surr_dat = np.zeros_like(data) # allocate space for the surrogate channels 
-
-    # for ix, ch_dat in enumerate(data): # apply the same swap to every event in a channel, but differ between channels 
-    #     surr_ch = swap_time_blocks(ch_dat, random_state=None)
-    #     surr_dat[ix, :, :] = surr_ch
-
-    # surr_dat = np.swapaxes(surr_dat, 0, 1) # swap back so it's events, chan, times 
-
-    # # make a new EpochArray from it
-    # surr_mne = mne.EpochsArray(surr_dat, 
-    #             mne_data.info, 
-    #             tmin=mne_data.tmin, 
-    #             events = mne_data.events, 
-    #             event_id = mne_data.event_id,
-    #             verbose='ERROR')
-
-    # data = mne_data.get_data(copy=True)
-    # surr_mne = make_surrogate_data(mne_data,
-    # method=surr_method, n_shuffles=1, rng_seed=rng_seed, return_generator=False)
 
     if metric == 'granger':
-        surr_conn = compute_gc_tr(mne_data=surr_mne, 
+        surr_conn = compute_gc_tr(mne_data=surr_mne,
                     band=band,
-                    indices=indices, 
-                    freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])], 
+                    indices=indices,
+                    freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])],
                     n_cycles=n_cycles[(freqs>=band[0]) & (freqs<=band[1])],
-                    rank=None, 
-                    gc_n_lags=gc_n_lags, 
-                    buf_ms=buf_ms, 
+                    rank=None,
+                    gc_n_lags=gc_n_lags,
+                    buf_ms=buf_ms,
                     avg_over_dim='time')
-        # I don't want to compute multivariate GC, so refactor the indices: 
-        # surr_conn = []
-
-        # for ix, _ in enumerate(indices[0]):
-        #     gc_indices = (np.array([[indices[0][ix]]]), np.array([[indices[1][ix]]]))
-        
-        #     gc = compute_gc_tr(mne_data=surr_mne, 
-        #             band=band,
-        #             indices=gc_indices, 
-        #             freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])], 
-        #             n_cycles=n_cycles[(freqs>=band[0]) & (freqs<=band[1])],
-        #             rank=None, 
-        #             gc_n_lags=gc_n_lags, 
-        #             buf_ms=buf_ms, 
-        #             avg_over_dim='time')
-            
-        #     surr_conn.append(gc)
-            
-        # surr_conn = np.hstack(surr_conn)
     else:
-        surr_conn = np.squeeze(spectral_connectivity_time(data=surr_mne, 
-                                    freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])], 
-                                    average=False, 
-                                    indices=indices, 
-                                    method=metric, 
-                                    sfreq=surr_mne.info['sfreq'], 
-                                    mode='cwt_morlet', 
-                                    fmin=band[0], fmax=band[1], faverage=True, 
-                                    padding=(buf_ms / 1000), 
+        surr_conn = np.squeeze(spectral_connectivity_time(data=surr_mne,
+                                    freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])],
+                                    average=False,
+                                    indices=indices,
+                                    method=metric,
+                                    sfreq=surr_mne.info['sfreq'],
+                                    mode='cwt_morlet',
+                                    fmin=band[0], fmax=band[1], faverage=True,
+                                    padding=(buf_ms / 1000),
                                     n_cycles=n_cycles[(freqs>=band[0]) & (freqs<=band[1])],
-                                    rank=None, 
+                                    rank=None,
                                     gc_n_lags=gc_n_lags,
                                     verbose='ERROR').get_data())
-    
+
     if n_pairs == 1:
         # reshape data
         surr_conn = surr_conn.reshape((surr_conn.shape[0], n_pairs))
@@ -2401,49 +1535,15 @@ def compute_connectivity(mne_data: Optional[mne.Epochs] = None, band: Optional[T
     if metric == 'gr_tc':
         raise ValueError('Use the function compute_gc_tr')
 
-    elif metric in ['granger', 'imcoh', 'cacoh']: 
+    elif metric in ['granger', 'imcoh', 'cacoh']:
         indices = (np.array([np.unique(indices[0]).tolist()]), np.array([np.unique(indices[1]).tolist()]))
 
     if avg_over_dim == 'epochs':
 
-        # if metric == 'sliding_gcmi':
-        #     # Compute power in the band first: 
-        #     signal1_filt = mne.filter.filter_data(signal1,
-        #             mne_data.info['sfreq'],
-        #             l_freq=freqs0[0],
-        #             h_freq=freqs0[1])
-        
-        # corrs = []
 
-        # for ei in range(nevents):
-
-
-        #     pairwise_bins, pairwise_connectivity = compute_sliding_gcmi(mne_data,
-        #     freqs fmin = band[0], fmax = band[1], cwt_freqs=freqs, cwt_n_cycles=n_cycles,
-        #     buf_ms, indices, 100, 1)
-
-
-
-        #     surr_pwise = []
-        #     for surr in surr_data:
-        #         mi_values, window_centers = oscillation_utils.gcmi_cc_sliding(
-        #         surr._data[:, 0, :], 
-        #         surr._data[:, 1, :], 
-        #         100, 1)
-
-        #         buf_mask = (window_centers>=pre_buf) & (window_centers<post_buf)
-
-        #         pwise_win = window_centers[buf_mask]
-        #         pwise = mi_values[buf_mask]
-        #         surr_pwise.append(pwise)
-
-        #     surr_data = oscillation_utils.make_surrogate_data(epochs_reref, method = 'swap_time_blocks', n_shuffles = 100)
-
-        #     zscored_pwise = (pwise - np.nanmean(surr_pwise, axis=0) / np.std(surr_pwise, axis=0))
-
-        if metric == 'amp': 
+        if metric == 'amp':
             raise ValueError('Cannot compute amplitude-amplitude coupling over epochs.')
-        if metric == 'psi': 
+        if metric == 'psi':
             pairwise_connectivity = np.squeeze(phase_slope_index(mne_data,
                                                                     indices=indices,
                                                                     sfreq=mne_data.info['sfreq'],
@@ -2454,35 +1554,16 @@ def compute_connectivity(mne_data: Optional[mne.Epochs] = None, band: Optional[T
                                                                     verbose='warning').get_data()[:, 0])
             # return pairwise_connectivity
         elif metric == 'granger':
-            pairwise_connectivity= compute_gc_tr(mne_data=mne_data, 
+            pairwise_connectivity= compute_gc_tr(mne_data=mne_data,
                     band=band,
-                    indices=indices, 
-                    freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])], 
+                    indices=indices,
+                    freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])],
                     n_cycles=n_cycles[(freqs>=band[0]) & (freqs<=band[1])],
-                    rank=None, 
-                    gc_n_lags=gc_n_lags, 
-                    buf_ms=buf_ms, 
+                    rank=None,
+                    gc_n_lags=gc_n_lags,
+                    buf_ms=buf_ms,
                     avg_over_dim='epochs')
-            # # I don't want to compute multivariate GC, so refactor the indices: 
-            # pairwise_connectivity = []
 
-            # for ix, _ in enumerate(indices[0]):
-            #     gc_indices = (np.array([[indices[0][ix]]]), np.array([[indices[1][ix]]]))
-            
-            #     gc = compute_gc_tr(mne_data=mne_data, 
-            #             band=band,
-            #             indices=gc_indices, 
-            #             freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])], 
-            #             n_cycles=n_cycles[(freqs>=band[0]) & (freqs<=band[1])],
-            #             rank=None, 
-            #             gc_n_lags=gc_n_lags, 
-            #             buf_ms=buf_ms, 
-            #             avg_over_dim='epochs')
-                
-            #     pairwise_connectivity.append(gc)
-                
-            # pairwise_connectivity = np.vstack(pairwise_connectivity)
-        
         elif metric == 'cacoh':
             pairwise_connectivity = np.abs(np.squeeze(spectral_connectivity_epochs(mne_data,
                                                     indices=indices,
@@ -2506,9 +1587,9 @@ def compute_connectivity(mne_data: Optional[mne.Epochs] = None, band: Optional[T
                                                             cwt_n_cycles=n_cycles,
                                                             verbose='ERROR').get_data()[:, 0])
         if metric in ['granger', 'imcoh', 'cacoh']:
-            # no pairs here: computed over whole multivariate state space 
+            # no pairs here: computed over whole multivariate state space
             n_pairs=1
-        else: 
+        else:
             n_pairs = len(indices[0])
 
         if metric not in ['granger', 'imcoh', 'cacoh']:
@@ -2516,20 +1597,13 @@ def compute_connectivity(mne_data: Optional[mne.Epochs] = None, band: Optional[T
                 # reshape data
                 pairwise_connectivity = pairwise_connectivity.reshape((pairwise_connectivity.shape[0], n_pairs))
             # # crop the buffer now:
-            if type(buf_ms) == int:
-                buf_rs = int((buf_ms/1000) * mne_data.info['sfreq'])
-                pairwise_connectivity = pairwise_connectivity[:, buf_rs:-buf_rs]
-            # account for asymmetry in the buffer: 
-            elif (type(buf_ms) == tuple) | (type(buf_ms) == list):
-                buf_rs = int((buf_ms[0]/1000) * mne_data.info['sfreq'])
-                buf_re = int((buf_ms[1]/1000) * mne_data.info['sfreq'])
-                pairwise_connectivity = pairwise_connectivity[:, buf_rs:-buf_re]
+            pairwise_connectivity = _crop_buffer_seconds(pairwise_connectivity, buf_ms, sfreq=mne_data.info['sfreq'])
 
         if n_surr > 0:
             surr_mne = make_surrogate_data(mne_data,
                 method=surr_method, n_shuffles=n_surr, return_generator=False)
-                            
-            if parallelize == True:
+
+            if parallelize:
                 def _process_surrogate_epochs(ns):
                     # print(f'Computing surrogate # {ns} - parallel')
                     surrogate_result = compute_surr_connectivity_epochs(surr_mne[ns], indices, metric, band, freqs, n_cycles, gc_n_lags=gc_n_lags, buf_ms=buf_ms)
@@ -2537,32 +1611,10 @@ def compute_connectivity(mne_data: Optional[mne.Epochs] = None, band: Optional[T
 
                 surrogates = Parallel(n_jobs=n_jobs)(delayed(_process_surrogate_epochs)(ns) for ns in range(n_surr))
                 surr_struct = np.stack(surrogates, axis=-1)
-            else: 
-                # data = np.swapaxes(mne_data.get_data(copy=False), 0, 1) # swap so now it's chan, events, times 
+            else:
+                surr_struct = np.zeros([pairwise_connectivity.shape[0], pairwise_connectivity.shape[1], n_surr]) # allocate space for all the surrogates
 
-                surr_struct = np.zeros([pairwise_connectivity.shape[0], pairwise_connectivity.shape[1], n_surr]) # allocate space for all the surrogates 
-
-                # progress_bar = tqdm(np.arange(n_surr), ascii=True, desc='Computing connectivity surrogates')
-                # data = mne_data.get_data(copy=True)
-
-                for ns in range(n_surr): 
-                    # print(f'Computing surrogate # {ns}')
-                    # surr_dat = np.zeros_like(data) # allocate space for the surrogate channels 
-                    # for ix, ch_dat in enumerate(data): # apply the same swap to every event in a channel, but differ between channels 
-                    #     surr_ch = swap_time_blocks(ch_dat, random_state=None)
-                    #     surr_dat[ix, :, :] = surr_ch
-                    # surr_dat = np.swapaxes(surr_dat, 0, 1) # swap back so it's events, chan, times 
-                    # # make a new EpochArray from it
-                    # surr_mne = mne.EpochsArray(surr_dat, 
-                    #             mne_data.info, 
-                    #             tmin=mne_data.tmin, 
-                    #             events = mne_data.events, 
-                    #             event_id = mne_data.event_id)
-
-                    # surr_mne = make_surrogate_data(mne_data.get_data(copy=False),
-                    # method=surr_method, n_shuffles=1, return_generator=False)
-
-
+                for ns in range(n_surr):
                     if metric == 'psi':
                         surr_conn = np.squeeze(phase_slope_index(surr_mne[ns],
                                                                     indices=indices,
@@ -2573,34 +1625,15 @@ def compute_connectivity(mne_data: Optional[mne.Epochs] = None, band: Optional[T
                                                                     cwt_n_cycles=n_cycles,
                                                                     verbose='warning').get_data()[:, 0])
                     elif metric == 'granger':
-                        surr_conn= compute_gc_tr(mne_data=surr_mne[ns], 
+                        surr_conn= compute_gc_tr(mne_data=surr_mne[ns],
                             band=band,
-                            indices=indices, 
-                            freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])], 
+                            indices=indices,
+                            freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])],
                             n_cycles=n_cycles[(freqs>=band[0]) & (freqs<=band[1])],
-                            rank=None, 
-                            gc_n_lags=gc_n_lags, 
-                            buf_ms=buf_ms, 
+                            rank=None,
+                            gc_n_lags=gc_n_lags,
+                            buf_ms=buf_ms,
                             avg_over_dim='epochs')
-                        # # I don't want to compute multivariate GC, so refactor the indices: 
-                        # surr_conn = []
-
-                        # for ix, _ in enumerate(indices[0]):
-                        #     gc_indices = (np.array([[indices[0][ix]]]), np.array([[indices[1][ix]]]))
-                        
-                        #     surr_gc = compute_gc_tr(mne_data=surr_mne[ns], 
-                        #             band=band,
-                        #             indices=gc_indices, 
-                        #             freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])], 
-                        #             n_cycles=n_cycles[(freqs>=band[0]) & (freqs<=band[1])],
-                        #             rank=None, 
-                        #             gc_n_lags=gc_n_lags, 
-                        #             buf_ms=buf_ms, 
-                        #             avg_over_dim='epochs')
-                            
-                        #     surr_conn.append(surr_gc)
-                            
-                        # surr_conn = np.vstack(surr_conn)
 
                     else:
                         surr_conn = np.squeeze(spectral_connectivity_epochs(surr_mne[ns],
@@ -2616,49 +1649,30 @@ def compute_connectivity(mne_data: Optional[mne.Epochs] = None, band: Optional[T
                         if n_pairs == 1:
                             # reshape data
                             surr_conn = surr_conn.reshape((surr_conn.shape[0], n_pairs))
-                        # crop the surrogate: 
-                        if type(buf_ms) == int:
-                            buf_rs = int((buf_ms/1000) * mne_data.info['sfreq'])
-                            surr_conn = surr_conn[:, buf_rs:-buf_rs]
-                        # account for asymmetry in the buffer: 
-                        elif (type(buf_ms) == tuple) | (type(buf_ms) == list):
-                            buf_rs = int((buf_ms[0]/1000) * mne_data.info['sfreq'])
-                            buf_re = int((buf_ms[1]/1000) * mne_data.info['sfreq'])
-                            surr_conn = surr_conn[:, buf_rs:-buf_re]
+                        # crop the surrogate:
+                        surr_conn = _crop_buffer_seconds(surr_conn, buf_ms, sfreq=mne_data.info['sfreq'])
 
                     surr_struct[:, :, ns] = surr_conn
                     _clear_output(wait=True)
 
-            surr_mean = np.nanmean(surr_struct, axis=-1)
-            surr_std = np.nanstd(surr_struct, axis=-1)
-            pairwise_connectivity = (pairwise_connectivity - surr_mean) / (surr_std)
-            
-            # surr_struct[:, :, -1] = pairwise_connectivity # add the real data in as the last entry 
-            # z_struct = zscore(surr_struct, axis=-1) # take the zscore across surrogate runs and the real data 
-            # pairwise_connectivity = z_struct[:, :, -1] # extract the real data
-    elif avg_over_dim == 'time':    
-        if metric == 'psi': 
-            raise ValueError('Cannot compute psi over time.')
-        
-        elif metric == 'gcmi':
-            
-            # crop the buffer first:
-            if type(buf_ms) == int:
-                buf_rs = int(buf_ms/1000) 
-                mne_data.crop(tmin=mne_data.tmin + buf_rs,
-                            tmax=mne_data.tmax - buf_rs)
-            # account for asymmetry in the buffer: 
-            elif (type(buf_ms) == tuple) | (type(buf_ms) == list):
-                buf_rs = int(buf_ms[0]/1000)
-                buf_re = int(buf_ms[1]/1000)
+            pairwise_connectivity = _zscore_against_surrogates(
+                pairwise_connectivity, surr_struct
+            )
 
-                mne_data.crop(tmin=mne_data.tmin + buf_rs,
-                            tmax=mne_data.tmax - buf_re)
-            
+    elif avg_over_dim == 'time':
+        if metric == 'psi':
+            raise ValueError('Cannot compute psi over time.')
+
+        elif metric == 'gcmi':
+
+            # crop the buffer first (returns a cropped copy; does not mutate
+            # the caller's mne_data in place):
+            mne_data = _crop_buffer_seconds(mne_data, buf_ms)
+
             # Apply time_window if specified (after buffer removal)
             if time_window is not None:
                 mne_data.crop(tmin=time_window[0], tmax=time_window[1])
-            
+
             pairwise_connectivity = phase_gcmi(mne_data,
                                                 indices,
                                                 freqs0=band,
@@ -2672,14 +1686,14 @@ def compute_connectivity(mne_data: Optional[mne.Epochs] = None, band: Optional[T
             if n_surr > 0:
 
                 surr_mne = make_surrogate_data(mne_data,
-                method=surr_method, n_shuffles=n_surr, return_generator=False)        
+                method=surr_method, n_shuffles=n_surr, return_generator=False)
 
-                surr_struct = np.zeros([pairwise_connectivity.shape[0], pairwise_connectivity.shape[1], n_surr]) # allocate space for all the surrogates 
+                surr_struct = np.zeros([pairwise_connectivity.shape[0], pairwise_connectivity.shape[1], n_surr]) # allocate space for all the surrogates
 
-                for ns in range(n_surr): 
+                for ns in range(n_surr):
 
-                    surr_conn = phase_gcmi(surr_mne[ns], 
-                                                    indices, 
+                    surr_conn = phase_gcmi(surr_mne[ns],
+                                                    indices,
                                                     freqs0=band,
                                                     freqs1=band1)
                     if n_pairs == 1:
@@ -2689,31 +1703,22 @@ def compute_connectivity(mne_data: Optional[mne.Epochs] = None, band: Optional[T
                     surr_struct[:, :, ns] = surr_conn
                     _clear_output(wait=True)
 
-                surr_mean = np.nanmean(surr_struct, axis=-1)
-                surr_std = np.nanstd(surr_struct, axis=-1)
-                pairwise_connectivity = (pairwise_connectivity - surr_mean) / (surr_std)
+                pairwise_connectivity = _zscore_against_surrogates(
+                    pairwise_connectivity, surr_struct
+                )
 
-        elif metric == 'amp': 
-            
-            # crop the buffer first:
-            if type(buf_ms) == int:
-                buf_rs = int(buf_ms/1000) 
-                mne_data.crop(tmin=mne_data.tmin + buf_rs,
-                          tmax=mne_data.tmax - buf_rs)
-            # account for asymmetry in the buffer: 
-            elif (type(buf_ms) == tuple) | (type(buf_ms) == list):
-                buf_rs = int(buf_ms[0]/1000)
-                buf_re = int(buf_ms[1]/1000)
-            
-                mne_data.crop(tmin=mne_data.tmin + buf_rs,
-                            tmax=mne_data.tmax - buf_re)
+        elif metric == 'amp':
+
+            # crop the buffer first (returns a cropped copy; does not mutate
+            # the caller's mne_data in place):
+            mne_data = _crop_buffer_seconds(mne_data, buf_ms)
 
             # Apply time_window if specified (after buffer removal)
             if time_window is not None:
                 mne_data.crop(tmin=time_window[0], tmax=time_window[1])
 
-            pairwise_connectivity = amp_amp_coupling(mne_data, 
-                                                     indices, 
+            pairwise_connectivity = amp_amp_coupling(mne_data,
+                                                     indices,
                                                      freqs0=band,
                                                      freqs1=band1)
             n_pairs = len(indices[0])
@@ -2726,34 +1731,16 @@ def compute_connectivity(mne_data: Optional[mne.Epochs] = None, band: Optional[T
 
                 surr_mne = make_surrogate_data(mne_data,
                 method=surr_method, n_shuffles=n_surr, return_generator=False)
-                                
-                # data = np.swapaxes(mne_data.get_data(copy=False), 0, 1) # swap so now it's chan, events, times 
-
-                surr_struct = np.zeros([pairwise_connectivity.shape[0], pairwise_connectivity.shape[1], n_surr]) # allocate space for all the surrogates 
-
-                # progress_bar = tqdm(np.arange(n_surr), ascii=True, desc='Computing connectivity surrogates')
-                # data = mne_data.get_data(copy=True)
 
 
-                for ns in range(n_surr): 
-                    # print(f'Computing surrogate # {ns}')
-                    # surr_dat = np.zeros_like(data) # allocate space for the surrogate channels 
-                    # for ix, ch_dat in enumerate(data): # apply the same swap to every event in a channel, but differ between channels 
-                    #     surr_ch = swap_time_blocks(ch_dat, random_state=None)
-                    #     surr_dat[ix, :, :] = surr_ch
-                    # surr_dat = np.swapaxes(surr_dat, 0, 1) # swap back so it's events, chan, times 
-                    # # make a new EpochArray from it
-                    # surr_mne = mne.EpochsArray(surr_dat, 
-                    #             mne_data.info, 
-                    #             tmin=mne_data.tmin, 
-                    #             events = mne_data.events, 
-                    #             event_id = mne_data.event_id)
+                surr_struct = np.zeros([pairwise_connectivity.shape[0], pairwise_connectivity.shape[1], n_surr]) # allocate space for all the surrogates
 
-                    # surr_mne = make_surrogate_data(mne_data.get_data(copy=False),
-                    # method=surr_method, n_shuffles=1, return_generator=False)
 
-                    surr_conn = amp_amp_coupling(surr_mne[ns], 
-                                                    indices, 
+
+                for ns in range(n_surr):
+
+                    surr_conn = amp_amp_coupling(surr_mne[ns],
+                                                    indices,
                                                     freqs0=band,
                                                     freqs1=band1)
                     if n_pairs == 1:
@@ -2763,82 +1750,55 @@ def compute_connectivity(mne_data: Optional[mne.Epochs] = None, band: Optional[T
                     surr_struct[:, :, ns] = surr_conn
                     _clear_output(wait=True)
 
-                surr_mean = np.nanmean(surr_struct, axis=-1)
-                surr_std = np.nanstd(surr_struct, axis=-1)
-                pairwise_connectivity = (pairwise_connectivity - surr_mean) / (surr_std)
-                # surr_struct[:, :, -1] = pairwise_connectivity # add the real data in as the last entry
-                # z_struct = zscore(surr_struct, axis=-1) # take the zscore across surrogate runs and the real data
-                # pairwise_connectivity = z_struct[:, :, -1] # extract the real data      
+                pairwise_connectivity = _zscore_against_surrogates(
+                    pairwise_connectivity, surr_struct
+                )
         else:
             # Apply time_window if specified - crop to include buffer + time window
             # The buffer will be handled by padding in spectral_connectivity_time
             # or by buf_ms in compute_gc_tr
             if time_window is not None:
                 # Convert buf_ms to seconds for cropping
-                if type(buf_ms) == int:
-                    buf_s = buf_ms / 1000
-                    crop_tmin = time_window[0] - buf_s
-                    crop_tmax = time_window[1] + buf_s
-                elif (type(buf_ms) == tuple) | (type(buf_ms) == list):
-                    buf_s_start = buf_ms[0] / 1000
-                    buf_s_end = buf_ms[1] / 1000
-                    crop_tmin = time_window[0] - buf_s_start
-                    crop_tmax = time_window[1] + buf_s_end
+                buf_s_start, buf_s_end = _crop_buffer_seconds(None, buf_ms)
+                crop_tmin = time_window[0] - buf_s_start
+                crop_tmax = time_window[1] + buf_s_end
+                mne_data = mne_data.copy()
                 mne_data.crop(tmin=crop_tmin, tmax=crop_tmax)
-            
+
             if metric == 'granger':
 
-                pairwise_connectivity = compute_gc_tr(mne_data=mne_data, 
+                pairwise_connectivity = compute_gc_tr(mne_data=mne_data,
                             band=band,
-                            indices=indices, 
-                            freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])], 
+                            indices=indices,
+                            freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])],
                             n_cycles=n_cycles[(freqs>=band[0]) & (freqs<=band[1])],
-                            rank=None, 
-                            gc_n_lags=gc_n_lags, 
-                            buf_ms=buf_ms, 
+                            rank=None,
+                            gc_n_lags=gc_n_lags,
+                            buf_ms=buf_ms,
                             avg_over_dim='time')
-                # # I don't want to compute multivariate GC, so refactor the indices: 
-                # pairwise_connectivity = []
-
-                # for ix, _ in enumerate(indices[0]):
-                #     gc_indices = (np.array([[indices[0][ix]]]), np.array([[indices[1][ix]]]))
-                
-                #     gc = compute_gc_tr(mne_data=mne_data, 
-                #             band=band,
-                #             indices=gc_indices, 
-                #             freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])], 
-                #             n_cycles=n_cycles[(freqs>=band[0]) & (freqs<=band[1])],
-                #             rank=None, 
-                #             gc_n_lags=gc_n_lags, 
-                #             buf_ms=buf_ms, 
-                #             avg_over_dim='time')
-                    
-                #     pairwise_connectivity.append(gc)
-                    
-                # pairwise_connectivity = np.hstack(pairwise_connectivity)
             else:
-                pairwise_connectivity = np.squeeze(spectral_connectivity_time(data=mne_data, 
-                                                    freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])], 
-                                                    average=False, 
-                                                    indices=indices, 
-                                                    method=metric, 
-                                                    sfreq=mne_data.info['sfreq'], 
-                                                    mode='cwt_morlet', 
-                                                    fmin=band[0], fmax=band[1], faverage=True, 
-                                                    padding=(buf_ms / 1000), 
+                pairwise_connectivity = np.squeeze(spectral_connectivity_time(data=mne_data,
+                                                    freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])],
+                                                    average=False,
+                                                    indices=indices,
+                                                    method=metric,
+                                                    sfreq=mne_data.info['sfreq'],
+                                                    mode='cwt_morlet',
+                                                    fmin=band[0], fmax=band[1], faverage=True,
+                                                    padding=(buf_ms / 1000),
                                                     n_cycles=n_cycles[(freqs>=band[0]) & (freqs<=band[1])],
                                                     rank=None,
                                                     gc_n_lags=gc_n_lags,
                                                     verbose='ERROR').get_data())
-                # This returns an array of shape (n_events, n_pairs) 
+                # This returns an array of shape (n_events, n_pairs)
                 # where n_pairs is the number of pairs of channels in indices
                 # and n_events is the number of events in the data
 
-            
+
             if metric in ['granger', 'imcoh', 'cacoh']:
-                # no pairs here: computed over whole multivariate state space 
+                # no pairs here: computed over whole multivariate state space
                 n_pairs=1
-            else: 
+            else:
                 n_pairs = len(indices[0])
 
             if n_pairs == 1:
@@ -2848,8 +1808,8 @@ def compute_connectivity(mne_data: Optional[mne.Epochs] = None, band: Optional[T
             if n_surr > 0:
                 surr_mne = make_surrogate_data(mne_data,
                     method=surr_method, n_shuffles=n_surr, return_generator=False)
-                                    
-                if parallelize == True:
+
+                if parallelize:
                     def _process_surrogate_time(ns):
                         # print(f'Computing surrogate # {ns} - parallel')
                         surrogate_result = compute_surr_connectivity_time(surr_mne[ns], indices, metric, band, freqs, n_cycles, buf_ms, gc_n_lags=gc_n_lags, rng_seed=ns)
@@ -2858,41 +1818,15 @@ def compute_connectivity(mne_data: Optional[mne.Epochs] = None, band: Optional[T
                     surrogates = Parallel(n_jobs=n_jobs)(delayed(_process_surrogate_time)(ns) for ns in range(n_surr))
                     surr_struct = np.stack(surrogates, axis=-1)
                 else:
-                    # data = np.swapaxes(mne_data.get_data(copy=False), 0, 1) # swap so now it's chan, events, times 
+                    surr_struct = np.zeros([pairwise_connectivity.shape[0], pairwise_connectivity.shape[1], n_surr]) # allocate space for all the surrogates
 
-                    surr_struct = np.zeros([pairwise_connectivity.shape[0], pairwise_connectivity.shape[1], n_surr]) # allocate space for all the surrogates 
+                    for ns in range(n_surr):
+                        # Reuse compute_surr_connectivity_time so the serial path
+                        # branches on metric == 'granger' (-> compute_gc_tr) exactly
+                        # like the parallel path above, instead of always calling
+                        # spectral_connectivity_time directly regardless of metric.
+                        surr_conn = compute_surr_connectivity_time(surr_mne[ns], indices, metric, band, freqs, n_cycles, buf_ms, gc_n_lags=gc_n_lags, rng_seed=ns)
 
-                    # progress_bar = tqdm(np.arange(n_surr), ascii=True, desc='Computing connectivity surrogates')
-                    # data = mne_data.get_data(copy=True)
-
-
-                    for ns in range(n_surr): 
-                        # print(f'Computing surrogate # {ns}')
-                        # surr_dat = np.zeros_like(data) # allocate space for the surrogate channels 
-                        # for ix, ch_dat in enumerate(data): # apply the same swap to every event in a channel, but differ between channels 
-                        #     surr_ch = swap_time_blocks(ch_dat, random_state=None)
-                        #     surr_dat[ix, :, :] = surr_ch
-                        # surr_dat = np.swapaxes(surr_dat, 0, 1) # swap back so it's events, chan, times 
-                        # # make a new EpochArray from it
-                        # surr_mne = mne.EpochsArray(surr_dat, 
-                        #             mne_data.info, 
-                        #             tmin=mne_data.tmin, 
-                        #             events = mne_data.events, 
-                        #             event_id = mne_data.event_id)
-                        
-                        surr_conn = np.squeeze(spectral_connectivity_time(data=surr_mne[ns], 
-                                                    freqs=freqs[(freqs>=band[0]) & (freqs<=band[1])], 
-                                                    average=False, 
-                                                    indices=indices, 
-                                                    method=metric, 
-                                                    sfreq=surr_mne[ns].info['sfreq'], 
-                                                    mode='cwt_morlet', 
-                                                    fmin=band[0], fmax=band[1], faverage=True, 
-                                                    padding=(buf_ms / 1000), 
-                                                    n_cycles=n_cycles[(freqs>=band[0]) & (freqs<=band[1])],
-                                                    gc_n_lags=gc_n_lags,
-                                                    verbose='ERROR').get_data())
-                        
                         if n_pairs == 1:
                             # reshape data
                             surr_conn = surr_conn.reshape((surr_conn.shape[0], n_pairs))
@@ -2900,12 +1834,9 @@ def compute_connectivity(mne_data: Optional[mne.Epochs] = None, band: Optional[T
                         surr_struct[:, :, ns] = surr_conn
                         _clear_output(wait=True)
 
-                surr_mean = np.nanmean(surr_struct, axis=-1)
-                surr_std = np.nanstd(surr_struct, axis=-1)
-                pairwise_connectivity = (pairwise_connectivity - surr_mean) / (surr_std)
-                # surr_struct[:, :, -1] = pairwise_connectivity # add the real data in as the last entry
-                # z_struct = zscore(surr_struct, axis=-1) # take the zscore across surrogate runs and the real data
-                # pairwise_connectivity = z_struct[:, :, -1] # extract the real data            
+                pairwise_connectivity = _zscore_against_surrogates(
+                    pairwise_connectivity, surr_struct
+                )
 
     return pairwise_connectivity
 
@@ -2942,7 +1873,7 @@ and Clayton T. Dickson.
 
 def BOSC_tf(eegsignal: np.ndarray, F: np.ndarray, Fsample: float, wavenumber: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute BOSC time-frequency matrix.
-    
+
     Parameters
     ----------
     eegsignal : np.ndarray
@@ -2953,7 +1884,7 @@ def BOSC_tf(eegsignal: np.ndarray, F: np.ndarray, Fsample: float, wavenumber: fl
         Sampling frequency.
     wavenumber : float
         Morlet wavelet wavenumber.
-    
+
     Returns
     -------
     tuple
@@ -2980,7 +1911,7 @@ def BOSC_tf(eegsignal: np.ndarray, F: np.ndarray, Fsample: float, wavenumber: fl
 
 def BOSC_detect(b: np.ndarray, powthresh: float, durthresh: float, Fsample: float) -> np.ndarray:
     """Detect oscillations using BOSC.
-    
+
     Parameters
     ----------
     b : np.ndarray
@@ -2991,17 +1922,17 @@ def BOSC_detect(b: np.ndarray, powthresh: float, durthresh: float, Fsample: floa
         Duration threshold.
     Fsample : float
         Sampling frequency.
-    
+
     Returns
     -------
     np.ndarray
         Binary detection vector.
-    """                           
+    """
 
     # number of time points
     nT=len(b)
     #t=np.arange(1,nT+1,1)/Fsample
-    
+
     # Step 1: power threshold
     x=b>powthresh
     # we have to turn the boolean to numeric
@@ -3011,11 +1942,13 @@ def BOSC_detect(b: np.ndarray, powthresh: float, durthresh: float, Fsample: floa
     if np.size(np.where(dx==1))!=0:
         pos=np.where(dx==1)[0]+1
         #pos = pos[0]
-    else: pos = []
+    else:
+        pos = []
     if np.size(np.where(dx==-1))!=0:
         neg=np.where(dx==-1)[0]+1
         #neg = neg[0]
-    else: neg = []
+    else:
+        neg = []
 
     # now do all the special cases to handle the edges
     detected=np.zeros(b.shape)
@@ -3044,26 +1977,26 @@ def BOSC_detect(b: np.ndarray, powthresh: float, durthresh: float, Fsample: floa
         # NOTE: by this time, length(pos)==length(neg), necessarily
         H = np.array([pos,neg])
         #np.concatenate((pos,neg), axis=0)
-    
-    if H.shape[0]>0: 
+
+    if H.shape[0]>0:
         # more than one "hole"
         # find epochs lasting longer than minNcycles*period
         goodep=H[1,]-H[0,]>=durthresh
         if not any(goodep):
-            H = [] 
-        else: 
+            H = []
+        else:
             H = H[:,goodep.nonzero()][:,0]
             # mark detected episode on the detected vector
             for h in range(H.shape[1]):
                 detected[np.arange(H[0][h], H[1][h],1)]=1
-        
+
     # ensure that outputs are integer
     detected = np.array(list(map(int, detected)))
     return detected
 
 def eBOSC_getThresholds(cfg_eBOSC: dict, TFR: np.ndarray, eBOSC: dict) -> Tuple[dict, np.ndarray, np.ndarray]:
     """Estimate static duration and power thresholds.
-    
+
     Parameters
     ----------
     cfg_eBOSC : dict
@@ -3072,7 +2005,7 @@ def eBOSC_getThresholds(cfg_eBOSC: dict, TFR: np.ndarray, eBOSC: dict) -> Tuple[
         Time-frequency matrix.
     eBOSC : dict
         eBOSC output structure.
-    
+
     Returns
     -------
     tuple
@@ -3080,7 +2013,7 @@ def eBOSC_getThresholds(cfg_eBOSC: dict, TFR: np.ndarray, eBOSC: dict) -> Tuple[
     """
 
     # concatenate power estimates in time across trials of interest
-    
+
     trial2extract = cfg_eBOSC['trial_background']
     # remove BGpad at beginning and end to avoid edge artifacts
     time2extract = np.arange(cfg_eBOSC['pad.background_sample'], TFR.shape[2]-cfg_eBOSC['pad.background_sample'],1)
@@ -3089,9 +2022,9 @@ def eBOSC_getThresholds(cfg_eBOSC: dict, TFR: np.ndarray, eBOSC: dict) -> Tuple[
     # concatenate trials in time dimension: permute dimensions, then reshape
     TFR_t = np.transpose(TFR, [1,2,0])
     BG = TFR_t.reshape(TFR_t.shape[0],TFR_t.shape[1]*TFR_t.shape[2])
-    del TFR_t, trial2extract, time2extract    
+    del TFR_t, trial2extract, time2extract
     # plt.imshow(BG[:,0:100], extent=[0, 1, 0, 1])
-    
+
     # if frequency ranges should be exluded to reduce the influence of
     # rhythmic peaks on the estimation of the linear background, the
     # following section removes these specified ranges
@@ -3121,9 +2054,9 @@ def eBOSC_getThresholds(cfg_eBOSC: dict, TFR: np.ndarray, eBOSC: dict) -> Tuple[
     fitInput = {}
     fitInput['f_'] = cfg_eBOSC['F'][freqKeep]
     fitInput['BG_'] = BG[freqKeep, :]
-   
+
     dataForBG = np.log10(fitInput['BG_']).mean(1)
-    
+
     # perform the robust linear fit, only including putatively aperiodic components (i.e., peak exclusion)
     # replicate TukeyBiweight from MATLABs robustfit function
     exog = np.log10(fitInput['f_'])
@@ -3137,7 +2070,7 @@ def eBOSC_getThresholds(cfg_eBOSC: dict, TFR: np.ndarray, eBOSC: dict) -> Tuple[
     pv[1] = rlm_results.params[0]
     mp = 10**(np.polyval(pv,np.log10(cfg_eBOSC['F'])))
 
-    # compute eBOSC power (pt) and duration (dt) thresholds: 
+    # compute eBOSC power (pt) and duration (dt) thresholds:
     # power threshold is based on a chi-square distribution with df=2 and mean as estimated above
     pt=chi2.ppf(cfg_eBOSC['threshold.percentile'],2)*mp/2
     # duration threshold is the specified number of cycles, so it scales with frequency
@@ -3162,7 +2095,7 @@ def eBOSC_getThresholds(cfg_eBOSC: dict, TFR: np.ndarray, eBOSC: dict) -> Tuple[
 
 def eBOSC_episode_sparsefreq(cfg_eBOSC: dict, detected: np.ndarray, TFR: np.ndarray) -> np.ndarray:
     """Sparsen detected matrix along frequency dimension.
-    
+
     Parameters
     ----------
     cfg_eBOSC : dict
@@ -3171,14 +2104,14 @@ def eBOSC_episode_sparsefreq(cfg_eBOSC: dict, detected: np.ndarray, TFR: np.ndar
         Detected matrix.
     TFR : np.ndarray
         Time-frequency matrix.
-    
+
     Returns
     -------
     np.ndarray
         Sparsed detected matrix.
-    """    
+    """
     # print('Creating sparse detected matrix ...')
-    
+
     freqWidth = (2/cfg_eBOSC['wavenumber'])*cfg_eBOSC['F']
     lowFreq = cfg_eBOSC['F']-(freqWidth/2)
     highFreq = cfg_eBOSC['F']+(freqWidth/2)
@@ -3190,12 +2123,14 @@ def eBOSC_episode_sparsefreq(cfg_eBOSC: dict, detected: np.ndarray, TFR: np.ndar
         if len(lastVal)>0:
             # first freq falling into range
             fmat[indF,0] = lastVal[-1]+1
-        else: fmat[indF,0] = 0
+        else:
+            fmat[indF,0] = 0
         firstVal = np.where(cfg_eBOSC['F']>=highFreq[indF])[0]
         if len(firstVal)>0:
             # last freq falling into range
             fmat[indF,2] = firstVal[0]-1
-        else: fmat[indF,2] = cfg_eBOSC['F'].shape[0]-1
+        else:
+            fmat[indF,2] = cfg_eBOSC['F'].shape[0]-1
     fmat[:,1] = np.arange(0, cfg_eBOSC['F'].shape[0],1)
     del indF
     range_cur = np.diff(fmat, axis=1)
@@ -3224,11 +2159,11 @@ def eBOSC_episode_sparsefreq(cfg_eBOSC: dict, detected: np.ndarray, TFR: np.ndar
 
 def eBOSC_episode_postproc_fwhm(cfg_eBOSC: dict, episodes: dict, TFR: np.ndarray) -> Tuple[dict, np.ndarray]:
     """Perform post-processing of episodes using FWHM correction.
-    
+
     This function performs post-processing of input episodes by checking
     whether 'detected' time points can trivially be explained by the FWHM of
     the wavelet used in the time-frequency transform.
-    
+
     Parameters
     ----------
     cfg_eBOSC : dict
@@ -3237,15 +2172,15 @@ def eBOSC_episode_postproc_fwhm(cfg_eBOSC: dict, episodes: dict, TFR: np.ndarray
         Table of episodes.
     TFR : np.ndarray
         Time-frequency matrix.
-    
+
     Returns
     -------
     tuple
         Tuple containing (episodes_new, detected_new).
     """
-    
+
     print("Applying FWHM post-processing ...")
-    
+
     # re-initialize detected_new (for post-proc results)
     detected_new = np.zeros(TFR.shape)
     # initialize new dictionary to save results in
@@ -3256,7 +2191,7 @@ def eBOSC_episode_postproc_fwhm(cfg_eBOSC: dict, episodes: dict, TFR: np.ndarray
     for e in range(len(episodes['Trial'])):
         # get temporary frequency vector
         f_ = episodes['Frequency'][e]
-        f_unique = np.unique(f_)           
+        f_unique = np.unique(f_)
         # find index within minor tolerance (float arrays)
         f_ind_unique = np.where(np.abs(cfg_eBOSC['F'][:,None] - f_unique) < 1e-5)
         f_ind_unique = f_ind_unique[0]
@@ -3277,7 +2212,7 @@ def eBOSC_episode_postproc_fwhm(cfg_eBOSC: dict, episodes: dict, TFR: np.ndarray
                 st=1/(2*np.pi*(f_unique/cfg_eBOSC['wavenumber']))
                 step_size = 1/cfg_eBOSC['fsample']
                 t=np.arange(-3.6*st[f],3.6*st[f]+step_size,step_size)
-                wave = np.exp(-t**2/(2*st[f]**2))*np.exp(1j*2*np.pi*f_unique[f]*t)                
+                wave = np.exp(-t**2/(2*st[f]**2))*np.exp(1j*2*np.pi*f_unique[f]*t)
                 if cfg_eBOSC['postproc.effSignal'] == 'all':
                     # Morlet wavelet with amplitude-power threshold modulation
                     m = TFR[f_ind_unique[f], int(t_ind[tp])]*wave
@@ -3296,12 +2231,12 @@ def eBOSC_episode_postproc_fwhm(cfg_eBOSC: dict, episodes: dict, TFR: np.ndarray
                     fwhm_a = fwhm_a+cfg_eBOSC['tmp.pt'][f_ind_unique[f]]
                 correctionDist = maxloc-index_fwhm
                 # extract FWHM amplitude of frequency- and amplitude-specific wavelet
-                # check that lower fwhm is part of signal 
+                # check that lower fwhm is part of signal
                 if tp-correctionDist >= 0:
                     # and that existing value is lower than update
                     if biasMat[f,tp-correctionDist] < fwhm_a:
                         biasMat[f,tp-correctionDist] = fwhm_a
-                # check that upper fwhm is part of signal 
+                # check that upper fwhm is part of signal
                 if tp+correctionDist+1 <= biasMat.shape[1]:
                     # and that existing value is lower than update
                     if biasMat[f,tp+correctionDist] < fwhm_a:
@@ -3327,11 +2262,11 @@ def eBOSC_episode_postproc_fwhm(cfg_eBOSC: dict, episodes: dict, TFR: np.ndarray
             keepEdgeRemovalOnly[np.arange(np.where(keep==1)[0][0],np.where(keep==1)[0][-1]+1)] = True
             keep = keepEdgeRemovalOnly
             del keepEdgeRemovalOnly
-            
+
         # get new episodes
         keep = np.concatenate(([0], keep, [0]))
         d_keep = np.diff(keep.astype(float))
-    
+
         if max(d_keep) == 1 and min(d_keep) == -1:
             # start and end indices
             ind_epsd_begin = np.where(d_keep == 1)[0]
@@ -3357,28 +2292,28 @@ def eBOSC_episode_postproc_fwhm(cfg_eBOSC: dict, episodes: dict, TFR: np.ndarray
                     episodesTable['DurationS'].append(np.diff(episodesTable['ColID'][-1])[0] / cfg_eBOSC['fsample'])
                     episodesTable['DurationC'].append(episodesTable['DurationS'][-1] * episodesTable['FrequencyMean'][-1])
                     episodesTable['Trial'].append(cfg_eBOSC['tmp_trial'])
-                    episodesTable['Channel'].append(cfg_eBOSC['tmp_channel']) 
+                    episodesTable['Channel'].append(cfg_eBOSC['tmp_channel'])
                     episodesTable['Onset'].append(cfg_eBOSC['time.time_tfr'][int(episodesTable['ColID'][-1][0])])
                     episodesTable['Offset'].append(cfg_eBOSC['time.time_tfr'][int(episodesTable['ColID'][-1][-1])])
                     episodesTable['SNR'].append(episodes['SNR'][e][tmp_col])
                     episodesTable['SNRMean'].append(np.mean(episodesTable['SNR'][-1]))
                     # set all detected points to one in binary detected matrix
                     detected_new[episodesTable['RowID'][-1],t_ind[tmp_col]] = 1
-                    
+
     # plt.imshow(detected_new, extent=[0, 1, 0, 1])
     # return post-processed episode dictionary and updated binary detected matrix
     return episodesTable, detected_new
 
 def eBOSC_episode_postproc_maxbias(cfg_eBOSC: dict, episodes: dict, TFR: np.ndarray) -> Tuple[dict, np.ndarray]:
     """Perform post-processing of episodes using maxbias correction.
-    
+
     This function performs post-processing of input episodes by checking
     whether 'detected' time points can be explained by the simulated extension of
     the wavelet used in the time-frequency transform.
-    
+
     This method works as follows: we estimate the bias introduced by
     wavelet convolution. The bias is represented by the amplitudes
-    estimated for the zero-shouldered signal (i.e. for which no real 
+    estimated for the zero-shouldered signal (i.e. for which no real
     data was initially available). The influence of episodic
     amplitudes on neighboring time points is assessed by scaling each
     time point's amplitude with the last 'rhythmic simulated time
@@ -3386,7 +2321,7 @@ def eBOSC_episode_postproc_maxbias(cfg_eBOSC: dict, episodes: dict, TFR: np.ndar
     rhythmic time points. At this time point the 'bias' is maximal,
     although more precisely, this amplitude does not represent a
     bias per se.
-    
+
     Parameters
     ----------
     cfg_eBOSC : dict
@@ -3395,25 +2330,25 @@ def eBOSC_episode_postproc_maxbias(cfg_eBOSC: dict, episodes: dict, TFR: np.ndar
         Table of episodes.
     TFR : np.ndarray
         Time-frequency matrix.
-    
+
     Returns
     -------
     tuple
         Tuple containing (episodes_new, detected_new).
     """
-    
+
     print("Applying maxbias post-processing ...")
-    
+
     # re-initialize detected_new (for post-proc results)
     N_freq = TFR.shape[0]
     N_tp = TFR.shape[1]
-    detected_new = np.zeros([N_freq, N_tp]);
+    detected_new = np.zeros([N_freq, N_tp])
     # initialize new dictionary to save results in
     # this is required as episodes may split, thus needing novel entries
     episodesTable = {}
     for entry in episodes:
         episodesTable[entry] = []
-    
+
     # generate "bias" matrix
     # the logic here is as follows: we take a sinusoid, zero-pad it, and get the TFR
     # the bias is the tfr power produced for the padding (where power should be zero)
@@ -3460,7 +2395,7 @@ def eBOSC_episode_postproc_maxbias(cfg_eBOSC: dict, episodes: dict, TFR: np.ndar
             ind1 = numpy.matlib.repmat(ind_f,len(f_vec),1)
             ind2 = np.reshape(f_vec,[-1,1])
             ind3 = np.reshape(temporalBiasIndices,[-1,1])
-            indices = np.ravel_multi_index([ind1, ind2, ind3], 
+            indices = np.ravel_multi_index([ind1, ind2, ind3],
                                            dims = B_bias.shape, order = 'C')
             tmp_biasVec = B_bias.flatten('C')[indices]
             # temporary "bias" vector (frequency-varying)
@@ -3487,7 +2422,7 @@ def eBOSC_episode_postproc_maxbias(cfg_eBOSC: dict, episodes: dict, TFR: np.ndar
         # get new episodes
         keep = np.concatenate(([0], keep, [0]))
         d_keep = np.diff(keep.astype(float))
-    
+
         if max(d_keep) == 1 and min(d_keep) == -1:
             # start and end indices
             ind_epsd_begin = np.where(d_keep == 1)[0]
@@ -3513,7 +2448,7 @@ def eBOSC_episode_postproc_maxbias(cfg_eBOSC: dict, episodes: dict, TFR: np.ndar
                     episodesTable['DurationS'].append(np.diff(episodesTable['ColID'][-1])[0] / cfg_eBOSC['fsample'])
                     episodesTable['DurationC'].append(episodesTable['DurationS'][-1] * episodesTable['FrequencyMean'][-1])
                     episodesTable['Trial'].append(cfg_eBOSC['tmp_trial'])
-                    episodesTable['Channel'].append(cfg_eBOSC['tmp_channel']) 
+                    episodesTable['Channel'].append(cfg_eBOSC['tmp_channel'])
                     episodesTable['Onset'].append(cfg_eBOSC['time.time_tfr'][int(episodesTable['ColID'][-1][0])])
                     episodesTable['Offset'].append(cfg_eBOSC['time.time_tfr'][int(episodesTable['ColID'][-1][-1])])
                     episodesTable['SNR'].append(episodes['SNR'][e][tmp_col])
@@ -3525,7 +2460,7 @@ def eBOSC_episode_postproc_maxbias(cfg_eBOSC: dict, episodes: dict, TFR: np.ndar
 
 def eBOSC_episode_rm_shoulder(cfg_eBOSC: dict, detected1: np.ndarray, episodes: dict):
     """Remove episode parts in trial shoulders.
-    
+
     Parameters
     ----------
     cfg_eBOSC : dict
@@ -3534,7 +2469,7 @@ def eBOSC_episode_rm_shoulder(cfg_eBOSC: dict, detected1: np.ndarray, episodes: 
         Detected matrix.
     episodes : dict
         Episodes dictionary.
-    
+
     Returns
     -------
     dict
@@ -3578,7 +2513,7 @@ def eBOSC_episode_rm_shoulder(cfg_eBOSC: dict, detected1: np.ndarray, episodes: 
             # update absolute on-/offsets (should remain the same)
             episodes['Onset'][j] = cfg_eBOSC['time.time_det'][int(episodes['ColID'][j][0])]
             episodes['Offset'][j] = cfg_eBOSC['time.time_det'][int(episodes['ColID'][j][-1])]
-    # remove now empty episodes from table    
+    # remove now empty episodes from table
     for entry in episodes:
         # https://stackoverflow.com/questions/21032034/deleting-multiple-indexes-from-a-list-at-once-python
         episodes[entry] = [v for i, v in enumerate(episodes[entry]) if i not in rmv]
@@ -3586,22 +2521,22 @@ def eBOSC_episode_rm_shoulder(cfg_eBOSC: dict, detected1: np.ndarray, episodes: 
 
 def eBOSC_episode_create(cfg_eBOSC: dict, TFR: np.ndarray, detected: np.ndarray, eBOSC: dict) -> Tuple[dict, np.ndarray]:
     """Create continuous rhythmic episodes and control for wavelet parameter impact.
-    
+
     This function creates continuous rhythmic "episodes" and attempts to control for the impact of wavelet parameters.
     Time-frequency points that best represent neural rhythms are identified by
     heuristically removing temporal and frequency leakage.
-    
+
     Frequency leakage: at each frequency x time point, power has to exceed neighboring frequencies.
     Then it is checked whether the detected time-frequency points belong to
-    a continuous episode for which (1) the frequency maximally changes by 
-    +/- n steps (cfg.eBOSC.fstp) from on time point to the next and (2) that is at 
+    a continuous episode for which (1) the frequency maximally changes by
+    +/- n steps (cfg.eBOSC.fstp) from on time point to the next and (2) that is at
     least as long as n number of cycles (cfg.eBOSC.threshold.duration) of the average freqency
     of that episode (a priori duration threshold).
-    
+
     Temporal leakage: The impact of the amplitude at each time point within a rhythmic episode on previous
     and following time points is tested with the goal to exclude supra-threshold time
     points that are due to the wavelet extension in time.
-    
+
     Parameters
     ----------
     cfg_eBOSC : dict
@@ -3613,7 +2548,7 @@ def eBOSC_episode_create(cfg_eBOSC: dict, TFR: np.ndarray, detected: np.ndarray,
     eBOSC : dict
         Main eBOSC output structure; necessary to read in
         prior eBOSC.episodes if they exist in a loop.
-    
+
     Returns
     -------
     tuple
@@ -3651,20 +2586,20 @@ def eBOSC_episode_create(cfg_eBOSC: dict, TFR: np.ndarray, detected: np.ndarray,
     episodesTable['Offset'] = []
     episodesTable['SNR'] = []
     episodesTable['SNRMean'] = []
-    
+
     # %% Accounting for the frequency spread of the wavelet
-    
+
     # Here, we compute the bandpass response as given by the wavelet
     # formula and apply half of the BP repsonse on top of the center frequency.
     # Because of log-scaling, the widths are not the same on both sides.
-    
-    detected = eBOSC_episode_sparsefreq(cfg_eBOSC, detected, TFR)    
-    
+
+    detected = eBOSC_episode_sparsefreq(cfg_eBOSC, detected, TFR)
+
     # %%  Create continuous rhythmic episodes
-    
+
     # define step size in adjacency matrix
     cfg_eBOSC['fstp'] = 1
-        
+
     # add zeros
     padding = np.zeros([cfg_eBOSC['fstp'],detected.shape[1]])
     detected_remaining = np.vstack([padding, detected, padding])
@@ -3697,17 +2632,17 @@ def eBOSC_episode_create(cfg_eBOSC: dict, TFR: np.ndarray, detected: np.ndarray,
             if tmp.size > 0:
                 y.append(next_point)
                 if tmp.size > 1:
-                    # JQK 161017: It is possible that an episode is branching 
-                    # two ways, hence we follow the 'strongest' branch; 
-                    # Note that there is no correction for 1/f here, but 
-                    # practically, it leads to satisfying results 
+                    # JQK 161017: It is possible that an episode is branching
+                    # two ways, hence we follow the 'strongest' branch;
+                    # Note that there is no correction for 1/f here, but
+                    # practically, it leads to satisfying results
                     # (i.e. following the longer episodes).
                     tmp_data = tmp_B1[next_freqs,next_point]
                     tmp = np.where(tmp_data == max(tmp_data))[0]
                 x.append(next_freqs[tmp[0]])
             else:
                 chck = 1
-            
+
         # check for passing the duration requirement
         # get average frequency
         avg_frq = np.mean(cfg_eBOSC['F'][np.array(x)-cfg_eBOSC['fstp']])
@@ -3724,24 +2659,24 @@ def eBOSC_episode_create(cfg_eBOSC: dict, TFR: np.ndarray, detected: np.ndarray,
             tmp_x = episodesTable['RowID'][-1]
             tmp_y = np.arange(int(episodesTable['ColID'][-1][0]),int(episodesTable['ColID'][-1][1])+1)
             linIdx = np.ravel_multi_index([np.reshape(tmp_x,[-1,1]),
-                                  np.reshape(tmp_y,[-1,1])], 
+                                  np.reshape(tmp_y,[-1,1])],
                                  dims=TFR.shape, order='C')
             episodesTable['Power'].append(np.single(TFR.flatten('C')[linIdx]))
             episodesTable['PowerMean'].append(np.mean(episodesTable['Power'][-1]))
             episodesTable['DurationS'].append(np.single(len(y)/cfg_eBOSC['fsample']))
             episodesTable['DurationC'].append(episodesTable['DurationS'][-1]*episodesTable['FrequencyMean'][-1])
             episodesTable['Trial'].append(cfg_eBOSC['tmp_trial']) # Note that the trial is non-zero-based
-            episodesTable['Channel'].append(cfg_eBOSC['tmp_channel']) 
+            episodesTable['Channel'].append(cfg_eBOSC['tmp_channel'])
             # episode onset in absolute time
-            episodesTable['Onset'].append(cfg_eBOSC['time.time_tfr'][int(episodesTable['ColID'][-1][0])]) 
+            episodesTable['Onset'].append(cfg_eBOSC['time.time_tfr'][int(episodesTable['ColID'][-1][0])])
             # episode offset in absolute time
-            episodesTable['Offset'].append(cfg_eBOSC['time.time_tfr'][int(episodesTable['ColID'][-1][-1])]) 
+            episodesTable['Offset'].append(cfg_eBOSC['time.time_tfr'][int(episodesTable['ColID'][-1][-1])])
             # extract (static) background power at frequencies
             episodesTable['SNR'].append(episodesTable['Power'][-1]/
                                  eBOSC['static.pt'].iloc[cfg_eBOSC['tmp_channelID'],
                                                          episodesTable['RowID'][-1]].values)
             episodesTable['SNRMean'].append(np.mean(episodesTable['SNR'][-1]))
-            
+
             # remove processed segment from detected matrix
             detected_remaining[x,y] = 0
             # set all detected points to one in binary detected matrix
@@ -3752,44 +2687,44 @@ def eBOSC_episode_create(cfg_eBOSC: dict, TFR: np.ndarray, detected: np.ndarray,
         else:
             # %% remove episode from consideration due to being lower than duration
             detected_remaining[x,y] = 0
-        
+
         # some sanity checks that episode selection was sensible
         #plt.imshow(detected, extent=[0, 1, 0, 1])
         #plt.imshow(detected_new, extent=[0, 1, 0, 1])
-    
+
     # %%  Exclude temporal amplitude "leakage" due to wavelet smearing
     # temporarily pass on power threshold for easier access
     cfg_eBOSC['tmp.pt'] = eBOSC['static.pt'].loc[cfg_eBOSC['tmp_channel']].values
-    
-    # SQ note: This doesn't work too well so fuck it 
+
+    # SQ note: This doesn't work too well so fuck it
     # only do this if there are any episodes to fine-tune
     if cfg_eBOSC['postproc.use'] == 'yes' and len(episodesTable['Trial']) > 0:
         if cfg_eBOSC['postproc.method'] == 'FWHM':
             [episodesTable, detected_new] = eBOSC_episode_postproc_fwhm(cfg_eBOSC, episodesTable, TFR)
         elif cfg_eBOSC['postproc.method'] == 'MaxBias':
             [episodesTable, detected_new] = eBOSC_episode_postproc_maxbias(cfg_eBOSC, episodesTable, TFR)
-        
+
     # %% remove episodes and part of episodes that fall into 'shoulder'
-    
+
     if len(episodesTable['Trial']) > 0 and cfg_eBOSC['pad.detection_sample']>0:
         episodesTable = eBOSC_episode_rm_shoulder(cfg_eBOSC,detected_new,episodesTable)
-    
+
     # %% if an episode list already exists, append results
-    
+
     if 'episodes' in eBOSC:
         # initialize dictionary entries if not existing
         if not len(eBOSC['episodes']):
             for entry in episodesTable:
-                eBOSC['episodes'][entry] = [] 
+                eBOSC['episodes'][entry] = []
         # append current results
         for entry in episodesTable:
             episodesTable[entry] = eBOSC['episodes'][entry] + episodesTable[entry]
-        
+
     return episodesTable, detected_new
 
 def eBOSC_wrapper(cfg_eBOSC: dict, data: pd.DataFrame) -> Tuple[dict, dict]:
     """Main eBOSC wrapper function. Executes eBOSC subfunctions.
-    
+
     Parameters
     ----------
     cfg_eBOSC : dict
@@ -3815,7 +2750,7 @@ def eBOSC_wrapper(cfg_eBOSC: dict, data: pd.DataFrame) -> Tuple[dict, dict]:
         Input time series data as a Pandas DataFrame with:
         - channels as columns
         - multiindex containing: 'time', 'epoch'
-    
+
     Returns
     -------
     tuple
@@ -3835,31 +2770,31 @@ def eBOSC_wrapper(cfg_eBOSC: dict, data: pd.DataFrame) -> Tuple[dict, dict]:
     channelNames.remove('epoch')
 
     # %% define some defaults for included channels and trials, if not specified
-    
+
     if not cfg_eBOSC['channel']:
         cfg_eBOSC['channel'] = channelNames # list of channel names
-    
+
     if not cfg_eBOSC['trial']:
         # remember to count trial 1 as zero
         cfg_eBOSC['trial'] = list(np.arange(0,len(pd.unique(data['epoch']))))
     # else: # this ensures the zero count
     #     cfg_eBOSC['trial'] = list(np.array(cfg_eBOSC['trial']))
-        
+
     if not cfg_eBOSC['trial_background']:
         cfg_eBOSC['trial_background'] = list(np.arange(0,len(pd.unique(data['epoch']))))
     # else: # this ensures the zero count
     #     cfg_eBOSC['trial_background'] = list(np.array(cfg_eBOSC['trial_background']) - 1)
 
     # %% calculate the sample points for paddding
-    
+
     cfg_eBOSC['pad.tfr_sample'] = int(cfg_eBOSC['pad.tfr_s'] * cfg_eBOSC['fsample'])
     cfg_eBOSC['pad.detection_sample'] = int(cfg_eBOSC['pad.detection_s'] * cfg_eBOSC['fsample'])
     cfg_eBOSC['pad.total_s'] = cfg_eBOSC['pad.tfr_s'] + cfg_eBOSC['pad.detection_s']
     cfg_eBOSC['pad.total_sample'] = int(cfg_eBOSC['pad.tfr_sample'] + cfg_eBOSC['pad.detection_sample'])
     cfg_eBOSC['pad.background_sample'] = int(cfg_eBOSC['pad.tfr_sample'])
-    
+
     # %% calculate time vectors (necessary for preallocating data frames)
-    
+
     n_trial = len(cfg_eBOSC['trial'])
     n_freq = len(cfg_eBOSC['F'])
     n_time_total = len(pd.unique(data.loc[data['epoch']==0, ('time')]))
@@ -3874,17 +2809,16 @@ def eBOSC_wrapper(cfg_eBOSC: dict, data: pd.DataFrame) -> Tuple[dict, dict]:
     # get timing and info for post-detected padding removal
     det_time2extract = np.arange(cfg_eBOSC['pad.detection_sample'], n_time_tfr-cfg_eBOSC['pad.detection_sample'],1)
     cfg_eBOSC['time.time_det'] = cfg_eBOSC['time.time_tfr'][det_time2extract]
-    n_time_det = len(cfg_eBOSC['time.time_det'])
-        
+
     # %% preallocate data frames
 
     eBOSC = {}
     eBOSC['static.bg_pow'] = pd.DataFrame(columns=cfg_eBOSC['F'])
-    eBOSC['static.bg_log10_pow'] = pd.DataFrame(columns=cfg_eBOSC['F'])    
+    eBOSC['static.bg_log10_pow'] = pd.DataFrame(columns=cfg_eBOSC['F'])
     eBOSC['static.pv'] = pd.DataFrame(columns=['slope', 'intercept'])
-    eBOSC['static.mp'] = pd.DataFrame(columns=cfg_eBOSC['F'])    
-    eBOSC['static.pt'] = pd.DataFrame(columns=cfg_eBOSC['F'])   
-    
+    eBOSC['static.mp'] = pd.DataFrame(columns=cfg_eBOSC['F'])
+    eBOSC['static.pt'] = pd.DataFrame(columns=cfg_eBOSC['F'])
+
     # Multiindex for channel x trial x frequency x time
     arrays = np.array([cfg_eBOSC['channel'],cfg_eBOSC['trial'],cfg_eBOSC['F'], cfg_eBOSC['time.time_det']],dtype=object)
     #tuples = list(zip(*arrays))
@@ -3894,16 +2828,16 @@ def eBOSC_wrapper(cfg_eBOSC: dict, data: pd.DataFrame) -> Tuple[dict, dict]:
     eBOSC['detected'] = pd.DataFrame(data=nullData, index=index)
     eBOSC['detected_ep'] = eBOSC['detected'].copy()
     del nullData, index
-    
+
     eBOSC['episodes'] = {}
 
     # %% main eBOSC loop
-    
+
     for channel in cfg_eBOSC['channel']:
         print('Channel: ' + channel + '; Nr. ' + str(cfg_eBOSC['channel'].index(channel)+1) + '/' + str(len(cfg_eBOSC['channel'])))
         cfg_eBOSC['tmp_channelID'] = cfg_eBOSC['channel'].index(channel)
         cfg_eBOSC['tmp_channel'] = channel
-                
+
         # %% Step 1: time-frequency wavelet decomposition for whole signal to prepare background fit
         n_trial = len(cfg_eBOSC['trial'])
         n_freq = len(cfg_eBOSC['F'])
@@ -3917,18 +2851,18 @@ def eBOSC_wrapper(cfg_eBOSC: dict, data: pd.DataFrame) -> Tuple[dict, dict]:
             wavenumber = cfg_eBOSC['wavenumber']
             [TFR[trial,:,:], tmp, tmp] = BOSC_tf(eegsignal,F,Fsample,wavenumber)
             del eegsignal,F,Fsample,wavenumber,tmp
-            
-        # %% plot example time-frequency spectrograms (only for intuition/debugging) 
+
+        # %% plot example time-frequency spectrograms (only for intuition/debugging)
         # assumes that multiple trials are present
         # plt.imshow(TFR[0,:,:], extent=[0, 1, 0, 1])
         # plt.imshow(TFR[:,:,:].mean(axis=0), extent=[0, 1, 0, 1])
         # plt.imshow(TFR[:,:,:].mean(axis=1), extent=[0, 1, 0, 1])
         # plt.imshow(TFR[:,:,:].mean(axis=2), extent=[0, 1, 0, 1])
-                
+
         # %% Step 2: robust background power fit (see 2020 NeuroImage paper)
-       
+
         [eBOSC, pt, dt] = eBOSC_getThresholds(cfg_eBOSC, TFR, eBOSC)
-         
+
         # %% application of thresholds to single trials
 
         for trial in cfg_eBOSC['trial']:
@@ -3942,10 +2876,10 @@ def eBOSC_wrapper(cfg_eBOSC: dict, data: pd.DataFrame) -> Tuple[dict, dict]:
             # tfr padding is removed to avoid edge artifacts from the wavelet
             # transform. Note that a padding fpr detection remains attached so that there
             # is no problems with too few sample points at the edges to
-            # fulfill the duration criterion.         
+            # fulfill the duration criterion.
             time2extract = np.arange(cfg_eBOSC['pad.tfr_sample'], TFR.shape[2]-cfg_eBOSC['pad.tfr_sample'],1)
             TFR_ = np.transpose(TFR[trial,:,time2extract],[1,0])
-            
+
             # %% Step 3: detect rhythms and calculate Pepisode
             # The next section applies both the power and the duration
             # threshold to detect individual rhythmic segments in the continuous signals.
@@ -3956,12 +2890,12 @@ def eBOSC_wrapper(cfg_eBOSC: dict, data: pd.DataFrame) -> Tuple[dict, dict]:
             # remove padding for detection (matrix with padding required for refinement)
             time2encode = np.arange(cfg_eBOSC['pad.detection_sample'], detected.shape[1]-cfg_eBOSC['pad.detection_sample'],1)
             eBOSC['detected'].loc[(channel, trial)] = np.reshape(detected[:,time2encode],[-1,1])
-            
+
             # %% Step 4 (optional): create table of separate rhythmic episodes
             [episodes, detected_ep] = eBOSC_episode_create(cfg_eBOSC,TFR_,detected,eBOSC)
             # insert detected episodes into episode structure
             eBOSC['episodes'] = episodes
-            
+
             # remove padding for detection (already done for eBOSC.episodes)
             time2encode = np.arange(cfg_eBOSC['pad.detection_sample'], detected_ep.shape[1]-cfg_eBOSC['pad.detection_sample'],1)
             eBOSC['detected_ep'].loc[(channel, trial)] = np.reshape(detected_ep[:,time2encode],[-1,1])
@@ -3986,10 +2920,10 @@ def compute_eBOSC_parallel(chan_name: str, MNE_object: mne.Epochs, subj_id: str,
                            do_plot: bool = False, save_path: str | None = None,
                            do_save: bool = False, mean_across_time: bool = False, mean_across_freqs: bool = False, both_dfs: bool = True, **kwargs) -> None:
     """Parallelize eBOSC computation over many channels simultaneously.
-    
-    This function is meant to parallelize our BOSC code to be computed over many channels simultaneously and save the results 
+
+    This function is meant to parallelize our BOSC code to be computed over many channels simultaneously and save the results
     to individual dataframes.
-    
+
     Parameters
     ----------
     chan_name : str
@@ -4021,7 +2955,7 @@ def compute_eBOSC_parallel(chan_name: str, MNE_object: mne.Epochs, subj_id: str,
         Whether to create both dataframes. Default is True.
     **kwargs
         Additional keyword arguments for eBOSC configuration.
-    
+
     Returns
     -------
     None
@@ -4039,7 +2973,7 @@ def compute_eBOSC_parallel(chan_name: str, MNE_object: mne.Epochs, subj_id: str,
     cfg_eBOSC = kwargs
     cfg_eBOSC['channel'] = [chan_name]
 
-    # Compute BOSC: 
+    # Compute BOSC:
     [eBOSC, cfg] = eBOSC_wrapper(cfg_eBOSC, data_df)
 
     # Cut off buffer time
@@ -4048,12 +2982,12 @@ def compute_eBOSC_parallel(chan_name: str, MNE_object: mne.Epochs, subj_id: str,
 
     eBOSC['detected'] = eBOSC['detected'].reset_index().rename(columns={0:'prop_detect'})
 
-    # Update: Let's actually do this AFTER loading the saved BOSC results so we are not being redundant. 
-    # # Add events to the BOSC data:  
+    # Update: Let's actually do this AFTER loading the saved BOSC results so we are not being redundant.
+    # # Add events to the BOSC data:
     # event_df['trial'] = eBOSC['detected']['trial'].unique()
     # eBOSC['detected'] = eBOSC['detected'].merge(event_df, on=['trial'])
 
-    # identify frequency bands 
+    # identify frequency bands
     eBOSC['detected']['fband'] = eBOSC['detected'].frequency.apply(lambda x: 'theta' if x<10 else 'alpha' if (x>=10) & (x<14) else 'beta' if (x>=14) & (x<30) else 'slowgamma' if (x>=30) & (x<55) else 'hfa')
 
     # # get rid of all the annoying line messages
@@ -4065,34 +2999,34 @@ def compute_eBOSC_parallel(chan_name: str, MNE_object: mne.Epochs, subj_id: str,
         time_averaged_df.insert(0,'channel', chan_name)
         time_averaged_df.insert(0, 'region', elec_df[elec_df.label==chan_name].salman_region.values[0])
         time_averaged_df.insert(0,'subj', subj_id)
-        time_averaged_df['event'] = event_name    
-        if do_save: 
+        time_averaged_df['event'] = event_name
+        if do_save:
             time_averaged_df.to_csv(f'{save_path}/{subj_id}/scratch/eBOSC/{event_name}/dfs/{chan_name}_time_averaged_df.csv', index=False)
 
         time_resolved_df = eBOSC['detected'].groupby(['trial', 'fband', 'time']).mean().reset_index().drop(columns=['frequency'])
-        if do_save: 
+        if do_save:
             time_resolved_df.to_csv(f'{save_path}/{subj_id}/scratch/eBOSC/{event_name}/dfs/{chan_name}_time_resolved_df.csv', index=False)
-    
+
     if mean_across_time:
         time_averaged_df = pd.DataFrame(eBOSC['detected'].groupby(['trial', 'frequency']).mean()).reset_index().drop(columns=['time'])
         time_averaged_df.insert(0,'channel', chan_name)
         time_averaged_df.insert(0, 'region', elec_df[elec_df.label==chan_name].salman_region.values[0])
         time_averaged_df.insert(0,'subj', subj_id)
         time_averaged_df['event'] = event_name
-        if do_save: 
+        if do_save:
             time_averaged_df.to_csv(f'{save_path}/{subj_id}/scratch/eBOSC/{event_name}/dfs/{chan_name}_time_averaged_df.csv', index=False)
-    elif mean_across_freqs: 
-        # Average across frequencies within a band, rename some columns 
+    elif mean_across_freqs:
+        # Average across frequencies within a band, rename some columns
         time_resolved_df = eBOSC['detected'].groupby(['trial', 'fband', 'time']).mean().reset_index().drop(columns=['frequency'])
-        if do_save: 
+        if do_save:
             time_resolved_df.to_csv(f'{save_path}/{subj_id}/scratch/eBOSC/{event_name}/dfs/{chan_name}_time_resolved_df.csv', index=False)
-    
-#     THE FOLLOWING CODE APPLIE TO TFR parallelized code as well!! 
+
+#     THE FOLLOWING CODE APPLIE TO TFR parallelized code as well!!
 #     if do_plot:
 #         # If we want to plot we need the event data and the condition information
 #         fig, ax = plt.subplots(nrows=1, ncols=2, figsize=[10,5], sharex=True, sharey=True)
-#         for ix, cond in enumerate(conditions): 
-#             # Plot: 
+#         for ix, cond in enumerate(conditions):
+#             # Plot:
 #             detected_avg = pd.DataFrame(eBOSC['detected'].query(cond).groupby(['frequency', 'time']).mean().drop(columns=['trial'])['prop_detect'])
 
 #             # eBOSC['detected'].groupby(level=['frequency', 'time']).mean()
@@ -4103,4 +3037,4 @@ def compute_eBOSC_parallel(chan_name: str, MNE_object: mne.Epochs, subj_id: str,
 #             cur_freq = eBOSC['detected'].frequency.unique()
 #             # cur_multiindex.get_level_values('frequency').unique()
 
-            
+

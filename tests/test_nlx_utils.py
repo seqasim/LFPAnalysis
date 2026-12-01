@@ -6,7 +6,6 @@ import datetime as dt
 
 import numpy as np
 import pytest
-
 from LFPAnalysis import nlx_utils
 
 

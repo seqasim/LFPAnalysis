@@ -1,6 +1,8 @@
 # repo specific files we don't need to include 
 scripts/Condensed Notebook Memory-Bandit.ipynb
 LFPAnalysisBook/worked-examples/day2_preprocess_salma.ipynb
+LFPAnalysisBook/worked-examples/UI_LFP_Preprocessing.ipynb
+LFPAnalysisBook/worked-examples/inspect_edf.ipynb
 
 # Jupyter Notebook
 .ipynb_checkpoints
@@ -58,9 +60,11 @@ pip-delete-this-directory.txt
 .ruff_cache/
 .nox/
 .venv/
+.coverage
 
 # Documentation builds
 LFPAnalysisBook/_build/
+_build/
 
 # Cursor local state (rules drafts, handoffs, plans) — keep skills versioned
 .cursor/*
