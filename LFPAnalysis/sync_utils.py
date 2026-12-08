@@ -3,9 +3,19 @@
 from __future__ import annotations
 
 import warnings
+from typing import Any, Literal
 
 import numpy as np
 import scipy.stats
+
+PhotodiodePolarity = Literal["auto", "rising", "falling"]
+
+DEFAULT_CORRELATION_THRESHOLD = 0.999
+DEFAULT_MAX_SLOPE_DEV = 5e-4
+DEFAULT_INLIER_TOL_S = 0.05
+DEFAULT_MIN_MATCH_FRAC_NEURAL = 0.70
+DEFAULT_MIN_MATCH_FRAC_BEH = 0.60
+DEFAULT_MAX_DRIFT_MS = 50.0
 
 
 def moving_average(a, n=11, axis: int = -1):
@@ -36,13 +46,18 @@ def _normalized_sliding_windows(data, window_size: int, step_size: int = 1) -> n
     return np.divide(centered, norms, out=np.zeros_like(centered), where=norms > 0)
 
 
-def get_neural_ts_photodiode(mne_sync, smoothSize: int = 11, height: float = 0.5):
-    """Extract neural timestamps from a photodiode signal.
+def detect_photodiode_polarity(sig: np.ndarray) -> Literal["rising", "falling"]:
+    """Infer whether sync pulses rise from a low baseline or fall from a high one."""
+    arr = np.asarray(sig, dtype=float).ravel()
+    if arr.size == 0:
+        return "rising"
+    lo, hi = np.quantile(arr, [0.05, 0.95])
+    mid = 0.5 * (lo + hi)
+    frac_hi = float(np.mean(arr > mid))
+    return "falling" if frac_hi > 0.5 else "rising"
 
-    Accepts 1-D arrays or MNE Raw-like objects whose ``_data`` / ``get_data()``
-    returns shape ``(n_channels, n_times)``. When multiple channels are present,
-    the first channel is used.
-    """
+
+def _extract_photodiode_signal(mne_sync) -> np.ndarray:
     if hasattr(mne_sync, "get_data"):
         try:
             raw = np.asarray(mne_sync.get_data(picks=[0]), dtype=float)
@@ -54,22 +69,48 @@ def get_neural_ts_photodiode(mne_sync, smoothSize: int = 11, height: float = 0.5
         raw = np.asarray(mne_sync, dtype=float)
 
     if raw.ndim == 2:
-        sig = np.asarray(raw[0], dtype=float).ravel()
-    elif raw.ndim == 1:
-        sig = np.asarray(raw, dtype=float).ravel()
-    else:
-        raise ValueError(
-            f"Photodiode signal must be 1-D or (n_channels, n_times); got shape {raw.shape}."
-        )
+        return np.asarray(raw[0], dtype=float).ravel()
+    if raw.ndim == 1:
+        return np.asarray(raw, dtype=float).ravel()
+    raise ValueError(
+        f"Photodiode signal must be 1-D or (n_channels, n_times); got shape {raw.shape}."
+    )
+
+
+def get_neural_ts_photodiode(
+    mne_sync,
+    smoothSize: int = 11,
+    height: float = 0.5,
+    polarity: PhotodiodePolarity = "auto",
+):
+    """Extract neural timestamps from a photodiode signal.
+
+    Accepts 1-D arrays or MNE Raw-like objects whose ``_data`` / ``get_data()``
+    returns shape ``(n_channels, n_times)``. When multiple channels are present,
+    the first channel is used.
+
+    ``polarity="auto"`` inspects the baseline: a high baseline (inverted diode,
+    as in MS035/MS036) is treated as ``"falling"`` so pulse *onsets* are marked
+    rather than offsets ~500 ms later. Timestamps use leading-edge window
+    alignment (onset of the smoothing window).
+    """
+    sig = _extract_photodiode_signal(mne_sync)
     if sig.size == 0:
         return np.asarray([], dtype=float)
+
+    if polarity == "auto":
+        polarity = detect_photodiode_polarity(sig)
+    if polarity not in {"rising", "falling"}:
+        raise ValueError(f"Unsupported photodiode polarity '{polarity}'.")
 
     smoothed = moving_average(sig, n=smoothSize, axis=0)
     info = getattr(mne_sync, "info", None)
     sfreq = float(info["sfreq"]) if info is not None and "sfreq" in info else 1.0
-    # Align timestamps to the trailing edge of the moving-average window.
-    timestamp = (np.arange(len(smoothed)) + (smoothSize - 1)) / sfreq
+    # Leading-edge alignment: label the crossing at the start of the MA window.
+    timestamp = np.arange(len(smoothed), dtype=float) / sfreq
     zsig = scipy.stats.zscore(smoothed)
+    if polarity == "falling":
+        zsig = -zsig
     if np.all(np.isnan(zsig)):
         return np.asarray([], dtype=float)
     trig_ix = np.where((zsig[:-1] <= height) * (zsig[1:] > height))[0]
@@ -135,12 +176,150 @@ def sync_matched_pulses(beh_pulse, neural_pulse):
     return slope, offset, rval
 
 
+def _nearest_residuals(beh: np.ndarray, neural: np.ndarray, slope: float, offset: float):
+    pred = np.asarray(beh, dtype=float) * float(slope) + float(offset)
+    neural = np.asarray(neural, dtype=float)
+    if neural.size == 0:
+        return pred, np.full(pred.shape, np.nan), np.full(pred.shape, -1, dtype=int)
+    if neural.size == 1:
+        return pred, neural[0] - pred, np.zeros(pred.shape, dtype=int)
+    index = np.clip(np.searchsorted(neural, pred), 1, neural.size - 1)
+    left = neural[index - 1]
+    right = neural[index]
+    use_left = np.abs(pred - left) <= np.abs(pred - right)
+    chosen = np.where(use_left, index - 1, index).astype(int)
+    return pred, neural[chosen] - pred, chosen
+
+
+def unique_matched_indices(
+    beh_ts,
+    neural_ts,
+    slope: float,
+    offset: float,
+    *,
+    inlier_tol_s: float = DEFAULT_INLIER_TOL_S,
+) -> np.ndarray:
+    """Return behaviour indices uniquely matched to a neural pulse within ``inlier_tol_s``."""
+    beh = np.asarray(beh_ts, dtype=float).ravel()
+    neural = np.asarray(neural_ts, dtype=float).ravel()
+    _pred, resid, chosen = _nearest_residuals(beh, neural, slope, offset)
+    order = np.argsort(np.abs(resid))
+    used_beh: set[int] = set()
+    used_neural: set[int] = set()
+    keep: list[int] = []
+    for index in order:
+        if not np.isfinite(resid[index]) or abs(resid[index]) > inlier_tol_s:
+            continue
+        beh_i = int(index)
+        neural_i = int(chosen[index])
+        if beh_i in used_beh or neural_i in used_neural:
+            continue
+        used_beh.add(beh_i)
+        used_neural.add(neural_i)
+        keep.append(beh_i)
+    if not keep:
+        return np.asarray([], dtype=int)
+    keep_arr = np.asarray(keep, dtype=int)
+    return keep_arr[np.argsort(beh[keep_arr])]
+
+
+def verify_sync_alignment(
+    beh_ts,
+    neural_ts,
+    slope: float,
+    offset: float,
+    *,
+    max_slope_dev: float = DEFAULT_MAX_SLOPE_DEV,
+    inlier_tol_s: float = DEFAULT_INLIER_TOL_S,
+    min_match_frac_neural: float = DEFAULT_MIN_MATCH_FRAC_NEURAL,
+    min_match_frac_beh: float = DEFAULT_MIN_MATCH_FRAC_BEH,
+    max_drift_ms: float = DEFAULT_MAX_DRIFT_MS,
+) -> dict[str, Any]:
+    """Check that a sync line tracks uniquely matched pulses without a ramp."""
+    beh = np.asarray(beh_ts, dtype=float).ravel()
+    neural = np.asarray(neural_ts, dtype=float).ravel()
+    slope_dev = abs(float(slope) - 1.0)
+    keep = unique_matched_indices(beh, neural, slope, offset, inlier_tol_s=inlier_tol_s)
+    n_matched = int(keep.size)
+    match_frac_neural = float(n_matched / neural.size) if neural.size else float("nan")
+    match_frac_beh = float(n_matched / beh.size) if beh.size else float("nan")
+    if n_matched:
+        _pred, resid, _chosen = _nearest_residuals(beh, neural, slope, offset)
+        matched = resid[keep]
+        k = max(1, n_matched // 10)
+        inlier_median_ms = float(np.median(matched) * 1e3)
+        inlier_drift_ms = float((matched[-k:].mean() - matched[:k].mean()) * 1e3)
+    else:
+        inlier_median_ms = float("nan")
+        inlier_drift_ms = float("nan")
+
+    reasons: list[str] = []
+    if slope_dev > max_slope_dev:
+        reasons.append(f"slope_dev={slope_dev:.6g}>{max_slope_dev}")
+    if not np.isfinite(match_frac_neural) or match_frac_neural < min_match_frac_neural:
+        reasons.append(
+            f"match_frac_neural={match_frac_neural:.3f}<{min_match_frac_neural}"
+        )
+    if not np.isfinite(match_frac_beh) or match_frac_beh < min_match_frac_beh:
+        reasons.append(f"match_frac_beh={match_frac_beh:.3f}<{min_match_frac_beh}")
+    if not np.isfinite(inlier_drift_ms) or abs(inlier_drift_ms) > max_drift_ms:
+        reasons.append(f"drift_ms={inlier_drift_ms:.1f}>{max_drift_ms}")
+    return {
+        "passed": not reasons,
+        "reason": "; ".join(reasons) if reasons else "",
+        "n_matched": n_matched,
+        "match_frac_neural": match_frac_neural,
+        "match_frac_beh": match_frac_beh,
+        "inlier_median_ms": inlier_median_ms,
+        "inlier_drift_ms": inlier_drift_ms,
+        "slope_dev": slope_dev,
+        "slope": float(slope),
+        "offset": float(offset),
+    }
+
+
+def refine_sync_matched_pulses(
+    beh_ts,
+    neural_ts,
+    slope: float,
+    offset: float,
+    *,
+    tol0: float = 0.5,
+    min_tol: float = 0.01,
+    iters: int = 8,
+    inlier_tol_s: float = DEFAULT_INLIER_TOL_S,
+) -> tuple[float, float, int] | None:
+    """Iteratively refit slope/offset on uniquely matched pulses."""
+    beh = np.asarray(beh_ts, dtype=float).ravel()
+    neural = np.asarray(neural_ts, dtype=float).ravel()
+    slope_i = float(slope)
+    offset_i = float(offset)
+    tol = float(tol0)
+    used = 0
+    for _ in range(iters):
+        keep = unique_matched_indices(beh, neural, slope_i, offset_i, inlier_tol_s=tol)
+        if keep.size < 10:
+            return None
+        _pred, resid, chosen = _nearest_residuals(beh, neural, slope_i, offset_i)
+        result = scipy.stats.linregress(beh[keep], neural[chosen[keep]])
+        slope_i = float(result.slope)
+        offset_i = float(result.intercept)
+        used = int(keep.size)
+        tol = max(tol / 3.0, min_tol)
+    final = unique_matched_indices(
+        beh, neural, slope_i, offset_i, inlier_tol_s=inlier_tol_s
+    )
+    if final.size < 10 or abs(slope_i - 1.0) > 0.02:
+        return None
+    return slope_i, offset_i, used
+
+
 def synchronize_data_robust(
     beh_ts=None,
     neural_ts=None,
     window_size: int = 15,
     step_size: int = 1,
-    correlation_threshold: float = 0.99,
+    correlation_threshold: float = DEFAULT_CORRELATION_THRESHOLD,
 ):
     """Robustly synchronize behavioral and neural timestamps."""
     neural_diff = np.diff(neural_ts)
@@ -179,6 +358,71 @@ def synchronize_data_robust(
     return slope, offset, rval
 
 
+def synchronize_and_verify(
+    beh_ts,
+    neural_ts,
+    *,
+    window_size: int = 15,
+    correlation_threshold: float = DEFAULT_CORRELATION_THRESHOLD,
+    refine: bool = True,
+    verify: bool = True,
+    max_slope_dev: float = DEFAULT_MAX_SLOPE_DEV,
+    inlier_tol_s: float = DEFAULT_INLIER_TOL_S,
+    min_match_frac_neural: float = DEFAULT_MIN_MATCH_FRAC_NEURAL,
+    min_match_frac_beh: float = DEFAULT_MIN_MATCH_FRAC_BEH,
+    max_drift_ms: float = DEFAULT_MAX_DRIFT_MS,
+) -> tuple[float, float, float, dict[str, Any]]:
+    """Fit a robust sync, optionally refit on matched pulses, then verify."""
+    slope, offset, r_value = synchronize_data_robust(
+        beh_ts=beh_ts,
+        neural_ts=neural_ts,
+        window_size=window_size,
+        correlation_threshold=correlation_threshold,
+    )
+    if refine:
+        refined = refine_sync_matched_pulses(
+            beh_ts,
+            neural_ts,
+            slope,
+            offset,
+            inlier_tol_s=inlier_tol_s,
+        )
+        if refined is not None:
+            slope, offset, _used = refined
+            # Recompute r on the uniquely matched set for provenance.
+            keep = unique_matched_indices(
+                beh_ts, neural_ts, slope, offset, inlier_tol_s=inlier_tol_s
+            )
+            if keep.size >= 2:
+                _pred, _resid, chosen = _nearest_residuals(
+                    np.asarray(beh_ts, dtype=float),
+                    np.asarray(neural_ts, dtype=float),
+                    slope,
+                    offset,
+                )
+                _s, _o, r_value = sync_matched_pulses(
+                    np.asarray(beh_ts, dtype=float)[keep],
+                    np.asarray(neural_ts, dtype=float)[chosen[keep]],
+                )
+    diagnostics = verify_sync_alignment(
+        beh_ts,
+        neural_ts,
+        slope,
+        offset,
+        max_slope_dev=max_slope_dev,
+        inlier_tol_s=inlier_tol_s,
+        min_match_frac_neural=min_match_frac_neural,
+        min_match_frac_beh=min_match_frac_beh,
+        max_drift_ms=max_drift_ms,
+    )
+    if verify and not diagnostics["passed"]:
+        raise ValueError(
+            f"Sync failed verification: {diagnostics['reason']} "
+            f"(slope={slope:.8f}, offset={offset:.4f}, r={float(r_value):.6f})"
+        )
+    return float(slope), float(offset), float(r_value), diagnostics
+
+
 def synchronize_data(
     beh_ts=None,
     mne_sync=None,
@@ -186,11 +430,14 @@ def synchronize_data(
     windSize: int = 15,
     height: float = 0.5,
     sync_source: str = "photodiode",
+    polarity: PhotodiodePolarity = "auto",
 ):
     """Synchronize behavioral timestamps with MNE photodiode / TTL data."""
     if isinstance(sync_source, str):
         if sync_source == "photodiode":
-            neural_ts = get_neural_ts_photodiode(mne_sync, smoothSize, height)
+            neural_ts = get_neural_ts_photodiode(
+                mne_sync, smoothSize, height, polarity=polarity
+            )
             if len(neural_ts) < (len(beh_ts) // 1.5):
                 warnings.warn(
                     "Your height parameter may be too strict - consider setting it a little lower"
@@ -234,7 +481,11 @@ def synchronize_data(
     while (rval < 0.99) and (working_wind < 60):
         try:
             slope, offset, rval = synchronize_data_robust(
-                beh_ts, neural_ts, window_size=working_wind, step_size=1
+                beh_ts,
+                neural_ts,
+                window_size=working_wind,
+                step_size=1,
+                correlation_threshold=DEFAULT_CORRELATION_THRESHOLD,
             )
         except ValueError as exc:
             alignment_error = exc

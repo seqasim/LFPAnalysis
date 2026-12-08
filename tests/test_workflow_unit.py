@@ -348,7 +348,7 @@ def test_load_precomputed_sync_round_trip(tmp_path):
 
 
 @pytest.mark.unit
-def test_load_precomputed_sync_day2_inherits_day1(tmp_path):
+def test_load_precomputed_sync_day2_refuses_empty_or_missing(tmp_path):
     import pickle
 
     from LFPAnalysis import load_precomputed_sync
@@ -357,25 +357,21 @@ def test_load_precomputed_sync_day2_inherits_day1(tmp_path):
     slopes_path = tmp_path / "slopes.json"
     offsets_path = tmp_path / "offsets.json"
 
-    # Empty Day2 lists → inherit Day1.
+    # Empty Day2 lists → refuse (no Day1 inheritance).
     slopes_path.write_bytes(
         pickle.dumps({"UI001": {"Day1": [1.01], "Day2": []}})
     )
     offsets_path.write_bytes(
         pickle.dumps({"UI001": {"Day1": [-12.5], "Day2": []}})
     )
-    with pytest.warns(UserWarning, match="Day2.*UI001|UI001.*Day2"):
-        slope, offset = load_precomputed_sync(slopes_path, offsets_path, "UI001", "Day2")
-    assert slope == pytest.approx(1.01)
-    assert offset == pytest.approx(-12.5)
+    with pytest.raises(DataContractError, match="empty"):
+        load_precomputed_sync(slopes_path, offsets_path, "UI001", "Day2")
 
-    # Missing Day2 keys → inherit Day1.
+    # Missing Day2 keys → refuse.
     slopes_path.write_bytes(pickle.dumps({"UI002": {"Day1": [0.99]}}))
     offsets_path.write_bytes(pickle.dumps({"UI002": {"Day1": [3.0]}}))
-    with pytest.warns(UserWarning, match="UI002"):
-        slope, offset = load_precomputed_sync(slopes_path, offsets_path, "UI002", "Day2")
-    assert slope == pytest.approx(0.99)
-    assert offset == pytest.approx(3.0)
+    with pytest.raises(DataContractError, match="missing"):
+        load_precomputed_sync(slopes_path, offsets_path, "UI002", "Day2")
 
     # Empty Day2 with no Day1 still fails.
     slopes_path.write_bytes(pickle.dumps({"UI003": {"Day2": []}}))

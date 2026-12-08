@@ -24,6 +24,7 @@ ReferenceMethod = Literal["none", "bipolar", "wm", "car", "car_trimmed"]
 SpectralMethod = Literal["none", "psd", "fooof"]
 TfrMethod = Literal["none", "morlet"]
 SyncSource = Literal["none", "photodiode", "ttl", "precomputed"]
+PhotodiodePolarity = Literal["auto", "rising", "falling"]
 InputFormat = Literal["edf", "neuralynx", "mne"]
 
 # Raw and Epochs stay float64 for native MNE filtering and FIF save compatibility.
@@ -97,6 +98,8 @@ class SyncConfig:
     wind_size: int = 15
     height: float = 0.5
     use_robust: bool = False
+    polarity: PhotodiodePolarity = "auto"
+    verify: bool = True
     # When source='precomputed', these are required.
     slope: float | None = None
     offset: float | None = None

@@ -431,8 +431,8 @@ def load_precomputed_sync(
     - With neither: return the full ``(slopes, offsets)`` dictionaries for inspection.
     - Specifying only one of ``subject`` / ``day`` raises ``DataContractError``.
 
-    If ``day`` is ``Day2`` and that entry is missing or empty, but ``Day1`` has a
-    usable slope/offset, inherit Day1 values and emit a warning.
+    Missing or empty day entries raise ``DataContractError`` (Day 2 never inherits
+    Day 1 silently).
     """
     import json
     import pickle
@@ -484,17 +484,6 @@ def load_precomputed_sync(
     slope_raw, slope_ok = _sync_day_value(slope_by_day, day)
     offset_raw, offset_ok = _sync_day_value(offset_by_day, day)
     if not slope_ok or not offset_ok:
-        if _is_day2(day):
-            day1_slope, day1_slope_ok = _sync_day_value(slope_by_day, "Day1")
-            day1_offset, day1_offset_ok = _sync_day_value(offset_by_day, "Day1")
-            if day1_slope_ok and day1_offset_ok:
-                warnings.warn(
-                    f"No usable Day2 sync for '{subject}' "
-                    f"(missing or empty); inheriting Day1 slope/offset.",
-                    UserWarning,
-                    stacklevel=2,
-                )
-                return float(day1_slope), float(day1_offset)
         if day not in slope_by_day or day not in offset_by_day:
             raise DataContractError(
                 f"Day '{day}' missing for subject '{subject}' "
@@ -511,10 +500,6 @@ def load_precomputed_sync(
             "Compute and store photodiode/TTL sync before epoching."
         )
     return float(slope_raw), float(offset_raw)
-
-
-def _is_day2(day: str) -> bool:
-    return str(day).replace(" ", "").lower() == "day2"
 
 
 def _sync_day_value(by_day: dict[Any, Any], day: str) -> tuple[Any, bool]:

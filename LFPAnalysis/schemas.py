@@ -39,6 +39,10 @@ SYNC_SUMMARY_COLUMNS: tuple[str, ...] = (
     "n_behav_pulses",
     "n_neural_pulses",
     "r_value",
+    "match_frac",
+    "median_residual_ms",
+    "drift_ms",
+    "polarity",
 )
 TFR_METADATA_COLUMNS: tuple[str, ...] = (
     "method",
@@ -74,6 +78,10 @@ def build_sync_summary(
     n_behav_pulses: int = 0,
     n_neural_pulses: int = 0,
     r_value: float | None = None,
+    match_frac: float | None = None,
+    median_residual_ms: float | None = None,
+    drift_ms: float | None = None,
+    polarity: str | None = None,
 ) -> pd.DataFrame:
     """Create a one-row sync provenance table for the prep handoff."""
     return pd.DataFrame(
@@ -85,6 +93,10 @@ def build_sync_summary(
                 "n_behav_pulses": int(n_behav_pulses),
                 "n_neural_pulses": int(n_neural_pulses),
                 "r_value": r_value,
+                "match_frac": match_frac,
+                "median_residual_ms": median_residual_ms,
+                "drift_ms": drift_ms,
+                "polarity": polarity,
             }
         ],
         columns=SYNC_SUMMARY_COLUMNS,

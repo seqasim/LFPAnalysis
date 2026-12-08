@@ -20,7 +20,7 @@ from .config import (
     PrepConfig,
     SyncConfig,
 )
-from .exceptions import ConfigurationError
+from .exceptions import ConfigurationError, DataContractError
 from .results import PrepResult
 from .schemas import build_sync_summary, empty_sync_summary
 from .validation import ensure_supported
@@ -34,6 +34,21 @@ from .workflow import (
 )
 
 SYNC_SOURCES = {"none", "photodiode", "ttl", "precomputed"}
+
+
+def _sync_metrics_from_diagnostics(diagnostics: dict[str, Any] | None) -> dict[str, Any]:
+    if not diagnostics:
+        return {
+            "match_frac": None,
+            "median_residual_ms": None,
+            "drift_ms": None,
+        }
+    match_frac = diagnostics.get("match_frac_neural")
+    return {
+        "match_frac": float(match_frac) if match_frac is not None else None,
+        "median_residual_ms": diagnostics.get("inlier_median_ms"),
+        "drift_ms": diagnostics.get("inlier_drift_ms"),
+    }
 
 
 def synchronize_lfp(data, config: SyncConfig) -> tuple[float, float, dict[str, Any], pd.DataFrame]:
@@ -73,106 +88,95 @@ def synchronize_lfp(data, config: SyncConfig) -> tuple[float, float, dict[str, A
 
     from . import sync_utils
 
+    polarity: str | None = None
+    neural_ts: Any
+    sync_channel = None
+
     if config.source == "ttl":
         if config.nev_data is None:
             raise ConfigurationError("sync.source='ttl' requires sync.nev_data.")
-        if config.use_robust:
-            slope, offset, r_value = sync_utils.synchronize_data_robust(
-                beh_ts=config.behav_times,
-                neural_ts=sync_utils.get_neural_ts_ttl(config.nev_data),
-                window_size=config.wind_size,
+        neural_ts = sync_utils.get_neural_ts_ttl(config.nev_data)
+    else:
+        if config.sync_channel is None:
+            raise ConfigurationError(
+                "sync.source='photodiode' requires sync.sync_channel."
             )
-            details = {
-                "source": "ttl",
-                "slope": float(slope),
-                "offset": float(offset),
-                "r_value": float(r_value),
-                "n_behav_pulses": len(config.behav_times),
-            }
-            summary = build_sync_summary(
-                source="ttl",
-                slope=float(slope),
-                offset=float(offset),
-                n_behav_pulses=len(config.behav_times),
-                r_value=float(r_value),
+        if not hasattr(data, "copy"):
+            raise ConfigurationError("Photodiode sync requires an MNE Raw-like object.")
+        mne_sync = data.copy().pick([config.sync_channel])
+        sync_channel = config.sync_channel
+        polarity = (
+            sync_utils.detect_photodiode_polarity(
+                sync_utils._extract_photodiode_signal(mne_sync)
             )
-            return float(slope), float(offset), details, summary
-        slope, offset = sync_utils.synchronize_data(
-            beh_ts=config.behav_times,
-            mne_sync=config.nev_data,
-            smoothSize=config.smooth_size,
-            windSize=config.wind_size,
-            height=config.height,
-            sync_source="ttl",
+            if config.polarity == "auto"
+            else str(config.polarity)
         )
-        details = {
-            "source": "ttl",
-            "slope": float(slope),
-            "offset": float(offset),
-            "n_behav_pulses": len(config.behav_times),
-        }
-        summary = build_sync_summary(
-            source="ttl",
-            slope=float(slope),
-            offset=float(offset),
-            n_behav_pulses=len(config.behav_times),
-        )
-        return float(slope), float(offset), details, summary
-
-    # photodiode
-    if config.sync_channel is None:
-        raise ConfigurationError("sync.source='photodiode' requires sync.sync_channel.")
-    if not hasattr(data, "copy"):
-        raise ConfigurationError("Photodiode sync requires an MNE Raw-like object.")
-    mne_sync = data.copy().pick([config.sync_channel])
-    if config.use_robust:
         neural_ts = sync_utils.get_neural_ts_photodiode(
-            mne_sync, smoothSize=config.smooth_size, height=config.height
+            mne_sync,
+            smoothSize=config.smooth_size,
+            height=config.height,
+            polarity=config.polarity,
         )
-        slope, offset, r_value = sync_utils.synchronize_data_robust(
-            beh_ts=config.behav_times,
-            neural_ts=neural_ts,
-            window_size=config.wind_size,
-        )
-        details = {
-            "source": "photodiode",
-            "slope": float(slope),
-            "offset": float(offset),
-            "r_value": float(r_value),
-            "sync_channel": config.sync_channel,
-            "n_behav_pulses": len(config.behav_times),
-            "n_neural_pulses": len(neural_ts),
-        }
-        summary = build_sync_summary(
-            source="photodiode",
-            slope=float(slope),
-            offset=float(offset),
-            n_behav_pulses=len(config.behav_times),
-            n_neural_pulses=len(neural_ts),
-            r_value=float(r_value),
-        )
-        return float(slope), float(offset), details, summary
 
-    slope, offset = sync_utils.synchronize_data(
-        beh_ts=config.behav_times,
-        mne_sync=mne_sync,
-        smoothSize=config.smooth_size,
-        windSize=config.wind_size,
-        height=config.height,
-        sync_source="photodiode",
-    )
+    try:
+        if config.use_robust or config.verify:
+            slope, offset, r_value, diagnostics = sync_utils.synchronize_and_verify(
+                config.behav_times,
+                neural_ts,
+                window_size=config.wind_size,
+                refine=True,
+                verify=bool(config.verify),
+            )
+        else:
+            slope, offset = sync_utils.synchronize_data(
+                beh_ts=config.behav_times,
+                mne_sync=config.nev_data if config.source == "ttl" else mne_sync,
+                smoothSize=config.smooth_size,
+                windSize=config.wind_size,
+                height=config.height,
+                sync_source=config.source,
+                polarity=config.polarity if config.source == "photodiode" else "auto",
+            )
+            r_value = None
+            diagnostics = None
+            if config.verify:
+                diagnostics = sync_utils.verify_sync_alignment(
+                    config.behav_times, neural_ts, slope, offset
+                )
+                if not diagnostics["passed"]:
+                    raise ValueError(
+                        f"Sync failed verification: {diagnostics['reason']}"
+                    )
+    except ValueError as exc:
+        raise DataContractError(str(exc)) from exc
+
+    metrics = _sync_metrics_from_diagnostics(diagnostics)
     details = {
-        "source": "photodiode",
+        "source": config.source,
         "slope": float(slope),
         "offset": float(offset),
-        "sync_channel": config.sync_channel,
         "n_behav_pulses": len(config.behav_times),
+        "n_neural_pulses": int(len(neural_ts)),
+        "polarity": polarity,
+        **metrics,
     }
+    if r_value is not None:
+        details["r_value"] = float(r_value)
+    if sync_channel is not None:
+        details["sync_channel"] = sync_channel
+    if diagnostics is not None:
+        details["diagnostics"] = diagnostics
+
     summary = build_sync_summary(
-        source="photodiode",
+        source=config.source,
         slope=float(slope),
         offset=float(offset),
         n_behav_pulses=len(config.behav_times),
+        n_neural_pulses=int(len(neural_ts)),
+        r_value=float(r_value) if r_value is not None else None,
+        polarity=polarity,
+        **metrics,
     )
     return float(slope), float(offset), details, summary
 
